@@ -157,12 +157,3 @@ class DliPowerRestClient(RestClientBase):
             :returns: An :class:`ScriptApiGroup` instance for this client.
         """
         return self._node_script
-    
-
-if __name__ == "__main__":
-    credobj = BasicCredential(identifier="admin", categories=["rest"], username="admin", password="Acess2Power!!")
-
-    client = DliPowerRestClient("172.16.1.150", credobj)
-
-    client.relay.get_outlets()
-
