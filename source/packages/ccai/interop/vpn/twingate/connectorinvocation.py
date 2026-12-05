@@ -37,6 +37,14 @@ def compose_setup_argv(*, authkey: str, hostname: Optional[str] = None) -> List[
         signature unchanged. The two halves are split and passed as separate
         flags to the connector binary.
 
+        Both tokens are part of the returned argv, so they are visible in the
+        process list of the host (``ps``, ``/proc/<pid>/cmdline``) for as
+        long as the command runs, and to anything that records the argv the
+        command runner is given. The ``setup`` command line composed here has
+        no form that reads a token from a file, so the private-file route
+        that :class:`TailscaleClient` uses for its auth key does not apply
+        (MYT-682).
+
         :param authkey: Combined ``"<access>:<refresh>"`` token bundle.
         :param hostname: Optional hostname to register with the control
             plane (passed as ``--name=<hostname>``).

@@ -24,9 +24,12 @@ from datetime import datetime, timedelta
 
 from ccai.errors.exceptions import SemanticError
 
+from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
+
 from ccai.networking.multicast import create_multicast_listener_socket
 from ccai.networking.constants import MDNS_GROUP_ADDR, MDNS_PORT
 
+from ccai.interop.protocols.dns.aspectsdnsreceiver import AspectsDnsReceiver, DEFAULT_DNS_RECEIVER_ASPECTS
 from ccai.interop.protocols.dns.dnsconst import DNS_RECEIVE_BUFFER
 from ccai.interop.protocols.dns.dnsflags import DEFAULT_DNS_FLAGS_QUERY
 from ccai.interop.protocols.dns.dnsinboundmessage import DnsInboundMessage
@@ -34,6 +37,7 @@ from ccai.interop.protocols.dns.dnsoutboundmessage import DnsOutboundMessage
 from ccai.interop.protocols.dns.dnsquestion import DnsQuestion
 from ccai.interop.protocols.dns.dnsconst import DnsRecordType, DnsRecordClass
 
+logger = getEnhancedLogger()
 
 DEFAULT_SEARCH_TIMEOUT = 30.0
 DEFAULT_RETRY_INTERVAL = 2.0
@@ -129,7 +133,8 @@ class MdnsBrowser:
     """
 
     def __init__(self, multicast_address: str = MDNS_GROUP_ADDR, multicast_port: int = MDNS_PORT,
-                 discover_interval: int = 60, ttl: int = 32) -> None:
+                 discover_interval: int = 60, ttl: int = 32, *,
+                 aspects: AspectsDnsReceiver = DEFAULT_DNS_RECEIVER_ASPECTS) -> None:
         """
             Initializes the :class:`MdnsBrowser` instance.
 
@@ -137,6 +142,8 @@ class MdnsBrowser:
             :param multicast_port: UDP port used for mDNS traffic.
             :param discover_interval: Interval in seconds for presence discovery.
             :param ttl: Time-to-live used for outbound multicast packets.
+            :param aspects: The receive aspects; ``aspects.skip_packet_exceptions`` selects the failures
+                            of a single received packet that are logged and skipped.
         """
 
         self._multicast_address = multicast_address
@@ -144,6 +151,7 @@ class MdnsBrowser:
         self._discover_interval = discover_interval
 
         self._ttl = ttl
+        self._aspects = aspects
 
         self._lock = threading.Lock()
 
@@ -522,7 +530,7 @@ class MdnsBrowser:
             try:
                 resp, addr = sock.recvfrom(DNS_RECEIVE_BUFFER)
 
-                self.process_search_response(addr, resp)
+                self._process_received_search_response(addr, resp)
                 
             except socket.timeout:
                 # A receive timeout is expected; it lets the loop re-check 'self._running' so the thread can exit.
@@ -537,6 +545,22 @@ class MdnsBrowser:
                     self._msearch_sock = None
                 finally:
                     self._lock.release()
+
+        return
+
+    def _process_received_search_response(self, from_endpoint: Tuple[str, int], msg_bytes: bytes):
+        """
+            Processes one datagram received by the search thread.  Failures covered by
+            ``aspects.skip_packet_exceptions`` are logged and the datagram is skipped, so one bad
+            datagram does not end the search thread.
+
+            :param from_endpoint: Tuple of source IP and port.
+            :param msg_bytes: Raw message bytes received.
+        """
+        try:
+            self.process_search_response(from_endpoint, msg_bytes)
+        except self._aspects.skip_packet_exceptions as perr:
+            logger.warning("MdnsBrowser: skipped a datagram from %s that could not be processed: %r", from_endpoint, perr)
 
         return
 

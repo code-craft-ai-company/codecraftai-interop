@@ -48,7 +48,7 @@ class DliPowerRestClient(RestClientBase):
             :param scheme: HTTP scheme used to communicate with the service.
             :param aspects: Default REST aspects used when making calls.
         """
-        super().__init__(host, credential, port, scheme, aspects)
+        super().__init__(host, credential, port=port, scheme=scheme, aspects=aspects)
 
         self._node_auth = AuthApiGroup(self)
         self._node_autoping = AutopingApiGroup(self)

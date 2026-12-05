@@ -32,7 +32,7 @@ from ccai.errors.exceptions import ConfigurationError, AbstractMethodError, Sema
 
 from ccai.interfaces.addressplane import AddressPlane, IDeviceAddressSet
 
-from ccai.interop.aspects import ActionPattern, AspectsCmd, LoggingPattern, DEFAULT_CMD_ASPECTS
+from ccai.interop.aspects import ActionPattern, AspectsCmd, LoggingPattern, DEFAULT_CMD_ASPECTS, DEFAULT_DECODE_ERRORS
 from ccai.credentials.sshcredential import SshCredential
 from ccai.interop.interfaces.isystemcontext import ISystemContext
 from ccai.xmodules.xformatting import indent_lines
@@ -48,6 +48,7 @@ from ccai.interop.protocols.ssh.sshconst import (
     TEMPLATE_COMMAND_SUCCESS
 )
 from ccai.interop.protocols.ssh.sshhelpers import (
+    redecode_output,
     primitive_directory_exists,
     primitive_file_exists,
     primitive_file_pull,
@@ -60,6 +61,38 @@ from ccai.interop.protocols.ssh.sshhelpers import (
 )
 
 logger = getEnhancedLogger()
+
+
+class SshJumpedClient(paramiko.SSHClient):
+    """
+        A :class:`paramiko.SSHClient` whose connection is tunneled through a 'direct-tcpip' channel of
+        a second client connected to a jump host.  Closing it also closes the jump host client.
+    """
+
+    def __init__(self, jump_client: paramiko.SSHClient):
+        """
+            :param jump_client: The client connected to the jump host that carries this connection.
+        """
+        super().__init__()
+        self._jump_client = jump_client
+        return
+
+    @property
+    def jump_client(self) -> paramiko.SSHClient:
+        """
+            The client connected to the jump host.
+        """
+        return self._jump_client
+
+    def close(self):
+        """
+            Closes the connection to the target host and then the connection to the jump host.
+        """
+        try:
+            super().close()
+        finally:
+            self._jump_client.close()
+        return
 
 
 class SshBase(ISystemContext):
@@ -79,7 +112,7 @@ class SshBase(ISystemContext):
     def __init__(self, host: str, primary_credential: SshCredential, users: Optional[Dict[str, SshCredential]] = None,
                  port: int = 22, jump: Union[str, SshJumpParams, None] = None, pty_params: Optional[dict] = None,
                  called_id: Optional[str]=None, look_for_keys: bool = False,
-                 verify_host_keys: bool = False,
+                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None,
                  aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
         """
             Initialize the base SSH helper class.
@@ -88,15 +121,18 @@ class SshBase(ISystemContext):
             :param primary_credential: Primary credential for authentication.
             :param users: Optional dictionary of additional users.
             :param port: SSH port number.
-            :param jump: Optional jump host specification.
+            :param jump: Optional jump host specification: a 'ProxyCommand' command line or an
+                         :class:`SshJumpParams` describing an SSH jump host.
             :param pty_params: Optional PTY parameters for interactive sessions.
             :param called_id: Identifier used in logs.
             :param look_for_keys: If ``True`` search for SSH keys automatically.
-            :param verify_host_keys: If ``True`` the system known_hosts is loaded and an
-                                     unknown host key is REJECTED (RejectPolicy). If ``False``
-                                     (default) unknown host keys are auto-accepted
-                                     (AutoAddPolicy) -- convenient for ephemeral test devices
-                                     but does not protect against MITM; enable for untrusted networks.
+            :param verify_host_keys: If ``True`` (default) the system known_hosts file (and
+                                     ``known_hosts_path`` when given) is loaded and an unknown
+                                     host key is REJECTED (RejectPolicy). Pass ``False`` to
+                                     auto-accept unknown host keys (AutoAddPolicy) for ephemeral
+                                     lab devices; that does not protect against MITM.
+            :param known_hosts_path: Optional known_hosts file to load in addition to the system
+                                     known_hosts when ``verify_host_keys`` is ``True``.
             :param aspects: Default command aspects for operations.
         """
         self._host = host
@@ -132,6 +168,12 @@ class SshBase(ISystemContext):
         
         self._look_for_keys = look_for_keys
         self._verify_host_keys = verify_host_keys
+        self._known_hosts_path = None
+        if known_hosts_path is not None:
+            self._known_hosts_path = os.path.expanduser(os.path.expandvars(known_hosts_path))
+            if not os.path.isfile(self._known_hosts_path):
+                errmsg = "The known_hosts file '{}' passed as 'known_hosts_path' does not exist.".format(known_hosts_path)
+                raise ConfigurationError(errmsg) from None
         self._aspects = aspects
 
         self._ipaddr = socket.gethostbyname(self._host)
@@ -172,6 +214,13 @@ class SshBase(ISystemContext):
         return self._jump
     
     @property
+    def known_hosts_path(self) -> Optional[str]:
+        """
+            The additional known_hosts file loaded when host keys are verified.
+        """
+        return self._known_hosts_path
+
+    @property
     def look_for_keys(self):
         """
             A value indicating if paramiko should search for keys.
@@ -205,6 +254,13 @@ class SshBase(ISystemContext):
             A dictionary of roles and user credentials that can be used for interaction with the remote SSH server.
         """
         return self._users
+
+    @property
+    def verify_host_keys(self) -> bool:
+        """
+            A value indicating if unknown host keys are rejected (``True``) or auto-accepted (``False``).
+        """
+        return self._verify_host_keys
 
     def lookup_user_by_uid(self, uid: int, update: bool = True) -> Union[str, None]:
         """
@@ -298,6 +354,8 @@ class SshBase(ISystemContext):
                 pty_params: Optional[dict] = None,
                 called_id: Optional[str] = None,
                 look_for_keys: bool = False,
+                verify_host_keys: bool = True,
+                known_hosts_path: Optional[str] = None,
                 aspects: AspectsCmd = DEFAULT_CMD_ASPECTS) -> "SshBase":
         """
             Construct an SSH context after resolving the dial target.
@@ -330,6 +388,8 @@ class SshBase(ISystemContext):
             :param pty_params: Optional PTY parameters.
             :param called_id: Identifier used in logs.
             :param look_for_keys: Whether to search for SSH keys.
+            :param verify_host_keys: Reject unknown host keys (default); ``False`` auto-accepts them.
+            :param known_hosts_path: Optional known_hosts file to load in addition to the system one.
             :param aspects: Command aspects for operations.
 
             :returns: A constructed ``cls`` instance bound to the
@@ -392,6 +452,7 @@ class SshBase(ISystemContext):
 
         instance = cls(resolved_host, primary_credential, users=users, port=port, jump=jump,
                        pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,
+                       verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path,
                        aspects=aspects)
         return instance
 
@@ -512,21 +573,29 @@ class SshBase(ISystemContext):
                 elif cl_keyraw is not None:
                     pkey = self._load_key(cl_keyraw, cl_keypasswd)
 
-                ssh_client = paramiko.SSHClient()
-                if self._verify_host_keys:
-                    # Verify against the system known_hosts and reject unknown keys.
-                    ssh_client.load_system_host_keys()
-                    ssh_client.set_missing_host_key_policy(paramiko.RejectPolicy())
-                else:
-                    # Auto-accept unknown host keys (convenient for ephemeral test
-                    # devices; does NOT protect against MITM -- see verify_host_keys).
-                    ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-
-                if self._jump is not None:
+                if isinstance(self._jump, SshJumpParams):
+                    # Connect to the jump host first and tunnel the connection to the target through
+                    # a 'direct-tcpip' channel; the returned client owns the jump client.
+                    jump_client = self._create_jump_client(self._jump)
+                    try:
+                        jump_channel = jump_client.get_transport().open_channel(
+                            "direct-tcpip", (self._host, self._port), ("127.0.0.1", 0))
+                    except BaseException:
+                        jump_client.close()
+                        raise
+                    ssh_client = SshJumpedClient(jump_client)
+                    self._apply_host_key_policy(ssh_client)
+                    ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
+                                    pkey=pkey, allow_agent=cl_allow_agent, sock=jump_channel, look_for_keys=self._look_for_keys)
+                elif self._jump is not None:
+                    ssh_client = paramiko.SSHClient()
+                    self._apply_host_key_policy(ssh_client)
                     proxy = paramiko.ProxyCommand(self._jump)
                     ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
                                     pkey=pkey, allow_agent=cl_allow_agent, sock = proxy, look_for_keys=self._look_for_keys)
                 else:
+                    ssh_client = paramiko.SSHClient()
+                    self._apply_host_key_policy(ssh_client)
                     ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
                                     pkey=pkey, allow_agent=cl_allow_agent, look_for_keys=self._look_for_keys)
                 
@@ -561,6 +630,56 @@ class SshBase(ISystemContext):
             raise ConnectionError(errmsg)
 
         return ssh_client
+
+    def _apply_host_key_policy(self, ssh_client: paramiko.SSHClient):
+        """
+            Applies the host key verification settings of this object to an SSHClient.
+
+            :param ssh_client: The :class:`paramiko.SSHClient` to configure before it connects.
+        """
+        if self._verify_host_keys:
+            # Verify against the known_hosts files and reject unknown keys.
+            ssh_client.load_system_host_keys()
+            if self._known_hosts_path is not None:
+                ssh_client.load_host_keys(self._known_hosts_path)
+            ssh_client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        else:
+            # Explicit opt-out: auto-accept unknown host keys (convenient for ephemeral
+            # lab devices; does NOT protect against MITM).
+            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        return
+
+    def _create_jump_client(self, jump: SshJumpParams) -> paramiko.SSHClient:
+        """
+            Creates an SSHClient connected to the jump host described by ``jump``.
+
+            :param jump: The :class:`SshJumpParams` describing the jump host and its credential.
+
+            :returns: An SSHClient connected to the jump host.
+        """
+        jump_cred = jump.credential
+
+        jump_keyfile = getattr(jump_cred, "keyfile", None)
+        jump_keyraw = getattr(jump_cred, "keyraw", None)
+        jump_keypasswd = getattr(jump_cred, "keypasswd", None)
+        jump_allow_agent = getattr(jump_cred, "allow_agent", None)
+
+        pkey = None
+        if jump_keyfile is not None:
+            pkey = self._load_key_file(jump_keyfile, jump_keypasswd)
+        elif jump_keyraw is not None:
+            pkey = self._load_key(jump_keyraw, jump_keypasswd)
+
+        jump_client = paramiko.SSHClient()
+        self._apply_host_key_policy(jump_client)
+        try:
+            jump_client.connect(jump.host, port=jump.port, username=jump_cred.username, password=jump_cred.password,
+                                pkey=pkey, allow_agent=jump_allow_agent, look_for_keys=self._look_for_keys)
+        except BaseException:
+            jump_client.close()
+            raise
+
+        return jump_client
 
     def _directory(self, ssh_client: paramiko.SSHClient, root_dir: str) -> dict:
         """
@@ -674,18 +793,32 @@ class SshBase(ISystemContext):
             tgt_tag = self._target_tag
 
         if isinstance(exp_status, int):
-            if status == exp_status:
-                if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.SUCCESS_ONLY:
-                    logger.info(TEMPLATE_COMMAND_SUCCESS % (tgt_tag, command, stdout, stderr) )
+            exp_status = [exp_status]
+
+        if status in exp_status:
+            if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.SUCCESS_ONLY:
+                logger.info(TEMPLATE_COMMAND_SUCCESS % (tgt_tag, command, stdout, stderr))
         else:
-            if status in exp_status:
-                if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.SUCCESS_ONLY:
-                    logger.info(TEMPLATE_COMMAND_SUCCESS % (tgt_tag, command, stdout, stderr))
-            else:
-                if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.FAILURE_ONLY:
-                    logger.error(TEMPLATE_COMMAND_FAILURE % (tgt_tag, command, stdout, stderr))
+            if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.FAILURE_ONLY:
+                logger.error(TEMPLATE_COMMAND_FAILURE % (tgt_tag, command, stdout, stderr))
 
         return
+
+    def _apply_decode_errors(self, stdout: str, stderr: str, aspects: AspectsCmd) -> Tuple[str, str]:
+        """
+            Applies the output decode error handler selected by the aspects.  The SSH helpers decode
+            with 'surrogateescape', which keeps undecodable bytes, so the conversion is lossless.
+
+            :param stdout: The standard output of the command.
+            :param stderr: The error output of the command.
+            :param aspects: The aspects of the call; ``aspects.decode_errors`` selects the handler.
+
+            :returns: The standard output and error output decoded with the selected handler.
+        """
+        decode_errors = getattr(aspects, "decode_errors", DEFAULT_DECODE_ERRORS)
+        stdout = redecode_output(stdout, decode_errors)
+        stderr = redecode_output(stderr, decode_errors)
+        return stdout, stderr
 
     def _run_cmd(self, ssh_runner: Union[paramiko.SSHClient, paramiko.Channel], command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None) -> Tuple[int, str, str]:
         """
@@ -736,6 +869,7 @@ class SshBase(ISystemContext):
                 status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
                     inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
 
+            stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
             self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
         # DO_UNTIL_SUCCESS, run the command until we get a successful expected result or a completion timeout has occured
@@ -750,6 +884,7 @@ class SshBase(ISystemContext):
                     status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
                         inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
 
+                stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
                 if isinstance(exp_status, int):
@@ -786,6 +921,7 @@ class SshBase(ISystemContext):
                     status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
                         inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
 
+                stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
                 if isinstance(exp_status, int):

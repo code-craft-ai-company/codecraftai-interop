@@ -52,9 +52,8 @@ class ScriptApiGroup(RestApiGroup):
         # Spec says Content-Type: application/json
         # client.perform_call with json=payload should handle it.
         
-        import json
         headers = {"Content-Type": "application/json"}
-        body_content = json.dumps(payload)
+        body_content = payload
         
         resp: requests.Response = client.perform_call(leaf=leaf, method="POST", params=None, body=body_content, headers=headers, exp_status=200, aspects=aspects)
         

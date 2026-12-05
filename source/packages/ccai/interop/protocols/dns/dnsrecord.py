@@ -193,9 +193,11 @@ class DnsRecord:
     def is_expired(self, now: Optional[float]) -> bool:
         """
             Returns true if this record is expired.
+
+            :param now: The current time in milliseconds (see :func:`current_time_millis`), or None for now.
         """
         if now is None:
-            now = time.time()
+            now = current_time_millis()
 
         bval = self._when_expires <= now
         return bval
@@ -203,9 +205,11 @@ class DnsRecord:
     def is_stale(self, now: Optional[float]) -> bool:
         """
             Returns true if this record is stale.
+
+            :param now: The current time in milliseconds (see :func:`current_time_millis`), or None for now.
         """
         if now is None:
-            now = time.time()
+            now = current_time_millis()
 
         bval = self._when_stale <= now
         return bval

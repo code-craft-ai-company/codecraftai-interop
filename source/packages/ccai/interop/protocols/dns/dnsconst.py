@@ -143,6 +143,24 @@ class DnsQr(enum.IntEnum):
     Response = 1
 
 
+def _create_unassigned_member(enum_type: type, value: object) -> object:
+    """
+        Creates a pseudo member of a 4-bit DNS header code enumeration for a value that has no
+        assigned name.
+
+        :param enum_type: The :class:`enum.IntEnum` type the value belongs to.
+        :param value: The value that has no member.
+
+        :returns: A pseudo member named 'Unassigned<value>', or None if the value is not a 4-bit code.
+    """
+    rtnval = None
+    if isinstance(value, int) and 0 <= value <= 0x0F:
+        rtnval = int.__new__(enum_type, value)
+        rtnval._name_ = "Unassigned{}".format(value)
+        rtnval._value_ = value
+    return rtnval
+
+
 @enum.unique
 class DnsOpCode(enum.IntEnum):
     """
@@ -154,6 +172,16 @@ class DnsOpCode(enum.IntEnum):
                  # 3 is available
     Notify = 4   # RFC1996
     Update = 5   # RFC2136
+    Dso = 6      # RFC8490
+
+    @classmethod
+    def _missing_(cls, value):
+        """
+            Unassigned operation codes found in a received header are kept as pseudo members
+            instead of making the message unparsable.
+        """
+        rtnval = _create_unassigned_member(cls, value)
+        return rtnval
 
 
 @enum.unique
@@ -165,11 +193,23 @@ class DnsRespCode(enum.IntEnum):
     FormatError = 1
     ServerError = 2
     NameError = 3
+    NotImplementedError = 4   # NOTIMP, RFC1035
     Refused = 5
     NameExistsError = 6   # A 'name' that should not exist, does exist
     RRExistsError = 7
     NonAuthoritative = 8
     NotInZoneError = 9
+    NotZoneError = 10     # NOTZONE, RFC2136
+    DsoTypeNotImplementedError = 11   # DSOTYPENI, RFC8490
+
+    @classmethod
+    def _missing_(cls, value):
+        """
+            Unassigned response codes found in a received header are kept as pseudo members
+            instead of making the message unparsable.
+        """
+        rtnval = _create_unassigned_member(cls, value)
+        return rtnval
 
 
 
@@ -187,6 +227,9 @@ MAX_MSG_ABSOLUTE = 8966
 
 DNS_COMP_MASK = 0xC0
 DNS_OFFSET_MASK = 0x3F
+
+# A name is at most 255 octets, so a valid name never needs more than 127 compression pointers.
+DNS_MAX_COMPRESSION_HOPS = 127
 
 class DnsKnownServiceTypes:
     """

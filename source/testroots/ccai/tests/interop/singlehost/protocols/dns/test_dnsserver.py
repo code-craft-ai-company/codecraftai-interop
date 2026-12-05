@@ -1,7 +1,10 @@
 import socket
+import struct
 import threading
+import time
 
 import ccai.testbase as testbase
+from ccai.interop.protocols.dns import dnsserver as dnsserver_module
 from ccai.interop.protocols.dns.dnsconst import DnsRecordClass, DnsRecordType
 from ccai.interop.protocols.dns.dnsinboundmessage import DnsInboundMessage
 from ccai.interop.protocols.dns.dnsserver import DnsServer
@@ -243,4 +246,50 @@ def test_create_query_socket_on_a_platform_without_so_reuseport():
     testbase.assert_equal(sock.options[(socket.SOL_SOCKET, socket.SO_REUSEADDR)], 1)
     testbase.assert_equal(len(sock.options), 2)
     testbase.assert_equal(sock.closed, False)
+    return
+
+
+class StubResponderSocket:
+    """
+        Stand-in for the responder socket: hands out the scripted datagrams, then reports drained.
+    """
+
+    def __init__(self, packets, on_drained):
+        self._packets = list(packets)
+        self._on_drained = on_drained
+
+    def recvfrom(self, size):
+        if self._packets:
+            return self._packets.pop(0), ("192.0.2.10", 5353)
+        self._on_drained()
+        time.sleep(0.05)
+        raise OSError("drained")
+
+    def setsockopt(self, *args):
+        return
+
+    def bind(self, *args):
+        return
+
+    def close(self):
+        return
+
+
+def test_responder_thread_survives_a_malformed_packet():
+    """
+        MYT-213/MYT-214: a NOTIMP header and a datagram that fails to process do not end the responder
+        thread; nothing binds a real socket.
+    """
+    server = DnsServer()
+    drained = threading.Event()
+    notimp = struct.pack("!HHHHHH", 0, 0x8404, 0, 0, 0, 0)
+    stub = StubResponderSocket([notimp, b"\x00", notimp], on_drained=drained.set)
+    with create_module_patch(dnsserver_module.socket, "socket") as socket_patch:
+        socket_patch.configure(side_effect=lambda *args, **kwargs: stub)
+        thread = threading.Thread(target=server._entry_thread_response, args=(threading.Event(),), daemon=True)
+        thread.start()
+        drained.wait(3)
+        server._running = False
+        thread.join(2)
+    testbase.assert_true(drained.is_set(), "responder thread died before reading every datagram")
     return

@@ -14,9 +14,13 @@ __credits__ = []
 
 from typing import Optional, Sequence, Tuple, Union
 
+import os
+import signal
 import subprocess
 import threading
 import time
+
+import psutil
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
@@ -25,12 +29,44 @@ from ccai.waiting import TimeoutContext
 from ccai.errors.exceptions import SemanticError
 
 from ccai.interop.interfaces.isystemcontext import ISystemContext
-from ccai.interop.aspects import AspectsCmd, DEFAULT_CMD_ASPECTS, ActionPattern, LoggingPattern
+from ccai.interop.aspects import AspectsCmd, DEFAULT_CMD_ASPECTS, DEFAULT_DECODE_ERRORS, ActionPattern, LoggingPattern
 
 from ccai.xmodules.xformatting import indent_lines, format_command_result
 from ccai.xmodules.xlogging.monitoredscope import MonitoredScope
 
 logger = getEnhancedLogger()
+
+
+class LocalCommandTimeoutError(TimeoutError, subprocess.TimeoutExpired):
+    """
+        Raised when a local command does not complete within its timeout.  The command and all of
+        its descendants have been killed and reaped when this is raised.  It is a :class:`TimeoutError`
+        and, for callers written against earlier releases, a :class:`subprocess.TimeoutExpired`.
+    """
+
+    def __init__(self, command: str, timeout: float, stdout: str, stderr: str):
+        """
+            :param command: The command that timed out.
+            :param timeout: The timeout in seconds that expired.
+            :param stdout: The output the command produced before it was killed.
+            :param stderr: The error output the command produced before it was killed.
+        """
+        errmsg_lines = [
+            "The local command did not complete within {} seconds and was killed.".format(timeout),
+            "CMD: {}".format(command),
+            "STDOUT:",
+            indent_lines(stdout, 1),
+            "STDERR:",
+            indent_lines(stderr, 1)
+        ]
+        TimeoutError.__init__(self, os.linesep.join(errmsg_lines))
+        self.cmd = command
+        self.timeout = timeout
+        self.output = stdout
+        self.stdout = stdout
+        self.stderr = stderr
+        return
+
 
 class LocalCommandAgent(ISystemContext):
     """
@@ -79,6 +115,10 @@ class LocalCommandAgent(ISystemContext):
 
             :returns: The status, stdout and stderr from the command that was
                       run.
+
+            :raises LocalCommandTimeoutError: When a run of the command exceeds the shorter of
+                                              ``aspects.inactivity_timeout`` and ``aspects.completion_timeout``;
+                                              the command and its descendants are killed first.
         """
         # Go through the overrides and if they are not passed use the agent defaults.
 
@@ -90,6 +130,11 @@ class LocalCommandAgent(ISystemContext):
         inactivity_timeout = aspects.inactivity_timeout
         monitor_delay = aspects.monitor_delay
         logging_pattern = aspects.logging_pattern
+        decode_errors = getattr(aspects, "decode_errors", DEFAULT_DECODE_ERRORS)
+
+        # A local process gives no activity signal, so a single run is limited by the shorter of the
+        # inactivity and completion timeouts; the completion timeout is the total limit of a SINGLE_CALL.
+        process_timeout = min(inactivity_timeout, aspects.completion_timeout)
 
         status, stdout, stderr = None, None, None
 
@@ -102,13 +147,8 @@ class LocalCommandAgent(ISystemContext):
             # Setup a monitored scope for the local call in case of timeout failure
             with MonitoredScope("RUNCMD-SINGULAR", monmsg, completion_toctx, notify_delay=monitor_delay) as _:
 
-                proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-                stdout, stderr = proc.communicate(timeout=inactivity_timeout)
-                status = proc.returncode
+                status, stdout, stderr = self._run_process(command, process_timeout, decode_errors)
 
-
-            stdout = stdout.decode('utf8')
-            stderr = stderr.decode('utf8')
             self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
         # DO_UNTIL_SUCCESS, run the command until we get a successful expected result or a completion timeout has occured
@@ -120,12 +160,8 @@ class LocalCommandAgent(ISystemContext):
 
                 # Setup a monitored scope for the local call in case of timeout failure
                 with MonitoredScope("RUNCMD-DO_UNTIL_SUCCESS", monmsg, completion_toctx, notify_delay=monitor_delay) as _:
-                    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-                    stdout, stderr = proc.communicate(timeout=inactivity_timeout)
-                    status = proc.returncode
+                    status, stdout, stderr = self._run_process(command, process_timeout, decode_errors)
 
-                stdout = stdout.decode('utf8')
-                stderr = stderr.decode('utf8')
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
                 if isinstance(exp_status, int):
@@ -159,12 +195,8 @@ class LocalCommandAgent(ISystemContext):
             while True:
 
                 with MonitoredScope("RUNCMD-DO_WHILE_SUCCESS", monmsg, completion_toctx, notify_delay=monitor_delay) as _:
-                    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True)
-                    stdout, stderr = proc.communicate(timeout=inactivity_timeout)
-                    status = proc.returncode
+                    status, stdout, stderr = self._run_process(command, process_timeout, decode_errors)
 
-                stdout = stdout.decode('utf8')
-                stderr = stderr.decode('utf8')
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
                 if isinstance(exp_status, int):
@@ -230,18 +262,76 @@ class LocalCommandAgent(ISystemContext):
         msg = "Command result from a local agent."
 
         if isinstance(exp_status, int):
-            if status == exp_status:
-                if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.SUCCESS_ONLY:
-                    fullmsg = format_command_result(msg, command, status, stdout, stderr)
-                    logger.info(fullmsg)
+            exp_status = [exp_status]
+
+        if status in exp_status:
+            if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.SUCCESS_ONLY:
+                fullmsg = format_command_result(msg, command, status, stdout, stderr)
+                logger.info(fullmsg)
         else:
-            if status in exp_status:
-                if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.SUCCESS_ONLY:
-                    fullmsg = format_command_result(msg, command, status, stdout, stderr)
-                    logger.info(fullmsg)
-            else:
-                if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.FAILURE_ONLY:
-                    fullmsg = format_command_result(msg, command, status, stdout, stderr)
-                    logger.info(fullmsg)
+            if logging_pattern == LoggingPattern.ALL_RESULTS or logging_pattern == LoggingPattern.FAILURE_ONLY:
+                fullmsg = format_command_result(msg, command, status, stdout, stderr)
+                logger.error(fullmsg)
+
+        return
+
+    def _run_process(self, command: str, timeout: float, decode_errors: str) -> Tuple[int, str, str]:
+        """
+            Runs the command once in a shell and collects its result.  The command runs in its own
+            process group (POSIX) so that, on timeout, the shell and everything it started are killed.
+
+            :param command: The command to run.
+            :param timeout: The time in seconds the command may run.
+            :param decode_errors: The error handler used to decode output that is not valid UTF-8.
+
+            :returns: The status, stdout and stderr from the command that was run.
+
+            :raises LocalCommandTimeoutError: When the command does not complete within ``timeout``.
+        """
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True,
+                                start_new_session=(os.name == "posix"))
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_process_tree(proc)
+            # Reap the killed process and collect the output it produced before it was killed.
+            stdout, stderr = proc.communicate()
+            stdout = stdout.decode("utf-8", decode_errors)
+            stderr = stderr.decode("utf-8", decode_errors)
+            raise LocalCommandTimeoutError(command, timeout, stdout, stderr) from None
+
+        status = proc.returncode
+        stdout = stdout.decode("utf-8", decode_errors)
+        stderr = stderr.decode("utf-8", decode_errors)
+
+        return status, stdout, stderr
+
+    def _kill_process_tree(self, proc: subprocess.Popen):
+        """
+            Kills a process started by :meth:`_run_process` and all of its descendants.
+
+            :param proc: The process to kill.
+        """
+        if os.name == "posix":
+            # The process leads its own session and process group, so the group id is its pid.
+            try:
+                os.killpg(proc.pid, getattr(signal, "SIGKILL"))
+            except ProcessLookupError:
+                # The whole group has already exited.
+                pass
+        else:
+            descendants = []
+            try:
+                descendants = psutil.Process(proc.pid).children(recursive=True)
+            except psutil.NoSuchProcess:
+                # The shell has already exited.
+                descendants = []
+            for child in descendants:
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    # The child exited on its own.
+                    pass
+            proc.kill()
 
         return

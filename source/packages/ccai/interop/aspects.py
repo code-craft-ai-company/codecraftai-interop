@@ -60,6 +60,11 @@ DEFAULT_MUST_CONNECT = False
 
 DEFAULT_ALLOWED_ERROR_CODES: Tuple[int, ...] = ()
 
+# How command output bytes that are not valid UTF-8 are decoded.  'surrogateescape' keeps the
+# original bytes recoverable with ``text.encode("utf-8", "surrogateescape")``; 'replace' substitutes
+# U+FFFD; 'strict' raises :class:`UnicodeDecodeError` (the behaviour before this setting existed).
+DEFAULT_DECODE_ERRORS = "surrogateescape"
+
 class Aspects(AspectsBase):
     """
         Aspects are utilized with the interop APIs and agents such as the :class:`SSHAgent` class in order
@@ -159,7 +164,8 @@ class AspectsCmd(Aspects):
                        must_connect: bool = DEFAULT_MUST_CONNECT,
                        max_attempts: int = 1,
                        logger_name: Optional[str] = None,
-                       logger: Optional[logging.Logger]=None):
+                       logger: Optional[logging.Logger]=None,
+                       decode_errors: str = DEFAULT_DECODE_ERRORS):
         """
             Creates an :class:`AspectsCmd` instance.
 
@@ -187,11 +193,15 @@ class AspectsCmd(Aspects):
             :param max_attempts: Maximum attempts for callers that reconcile against a remote system.
             :param logger_name: Optional logger name a caller can route logs into.
             :param logger: Optional logger for output.
+            :param decode_errors: The error handler used to decode command output that is not valid
+                                  UTF-8: 'surrogateescape' (default, the original bytes stay
+                                  recoverable), 'replace' or 'strict'.
         """
         # Command fields are set first because the base initialiser freezes the instance.
         self.expected_status = expected_status
         self.user = user
         self.pty_params = pty_params
+        self.decode_errors = decode_errors
 
         super().__init__(action_pattern=action_pattern,
                          completion_timeout=completion_timeout,

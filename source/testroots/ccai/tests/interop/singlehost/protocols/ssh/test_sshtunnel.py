@@ -2,6 +2,9 @@
     Test module for SshTunnel functionality.
 """
 
+import time
+import urllib.parse
+
 import ccai.testbase as testbase
 from ccai.testbase.mocking import create_module_patch
 
@@ -184,4 +187,52 @@ def test_tunnel_properties():
             testbase.assert_equal(tunnel.remote_host, 'db.example.com')
             testbase.assert_equal(tunnel.remote_port, 3306)
             testbase.assert_equal(tunnel.is_active, True)
+    return
+
+
+class ActiveTransport:
+    def is_active(self):
+        return True
+
+
+class ActiveSSHClient:
+    def __init__(self):
+        self.closed = False
+
+    def get_transport(self):
+        return ActiveTransport()
+
+    def close(self):
+        self.closed = True
+
+
+def test_tunnel_shutdown_is_prompt_and_stops_the_forward_thread():
+    """
+        MYT-348: shutdown() returns promptly and the forwarding thread does not stay blocked in accept().
+        The tunnel listens on 127.0.0.1 only; no SSH connection is made.
+    """
+    tunnel = sshtunnel.SshTunnel._create_internal(ActiveSSHClient(), 0, "localhost", 5432)
+    thread = tunnel._forward_thread
+    start = time.time()
+    tunnel.shutdown()
+    elapsed = time.time() - start
+    alive = thread.is_alive()
+    testbase.assert_true(elapsed < 2.0 and not alive,
+                         "shutdown took %.1fs, forward thread alive afterwards: %s" % (elapsed, alive))
+    return
+
+
+def test_connection_string_round_trips_special_characters():
+    """
+        MYT-729: user name, password and database name are percent-encoded in the connection string.
+    """
+    tunnel = sshtunnel.SshTunnel.__new__(sshtunnel.SshTunnel)
+    tunnel._actual_local_port = 15432
+    url = tunnel.get_connection_string("my/db", "app@corp", "p@ss/w:rd")
+    parts = urllib.parse.urlsplit(url)
+    testbase.assert_equal(parts.hostname, "127.0.0.1", "url=%s" % url)
+    testbase.assert_equal(parts.port, 15432, "url=%s" % url)
+    testbase.assert_equal(urllib.parse.unquote(parts.username or ""), "app@corp", "url=%s" % url)
+    testbase.assert_equal(urllib.parse.unquote(parts.password or ""), "p@ss/w:rd", "url=%s" % url)
+    testbase.assert_equal(urllib.parse.unquote(parts.path), "/my/db", "url=%s" % url)
     return

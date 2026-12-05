@@ -16,6 +16,9 @@ from typing import List
 import socket
 import threading
 
+from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
+
+from ccai.interop.protocols.dns.aspectsdnsreceiver import AspectsDnsReceiver, DEFAULT_DNS_RECEIVER_ASPECTS
 from ccai.interop.protocols.dns.dnsconst import DnsRecordClass, DnsRecordType
 from ccai.interop.protocols.dns.dnsflags import DEFAULT_DNS_FLAGS_QUERY
 from ccai.interop.protocols.dns.dnsquestion import DnsQuestion
@@ -31,19 +34,24 @@ DNSSD_SERVICES_ENUMERATION_PREFIX = "_services._dns-sd._udp"
 # Multicast DNS messages are sent with an IP TTL of 255 (RFC 6762 section 11).
 MDNS_MULTICAST_TTL = 255
 
+logger = getEnhancedLogger()
+
 class DnsServer:
     """
         A DNS server
     """
 
-    def __init__(self, endpoint=(MDNS_GROUP_ADDR, MDNS_PORT) ) -> None:
+    def __init__(self, endpoint=(MDNS_GROUP_ADDR, MDNS_PORT), *, aspects: AspectsDnsReceiver = DEFAULT_DNS_RECEIVER_ASPECTS) -> None:
         """
             Initializes the DNS server instance.
 
             :param endpoint: Tuple containing address and port for the service.
+            :param aspects: The receive aspects; ``aspects.skip_packet_exceptions`` selects the failures
+                            of a single received packet that are logged and skipped.
         """
 
         self._svc_addr, self._svc_port = endpoint
+        self._aspects = aspects
         
         self._thread_response = None
         self._running = False
@@ -137,6 +145,23 @@ class DnsServer:
 
         return sock
 
+    def _process_received_message(self, from_endpoint, msg_data: bytes):
+        """
+            Processes one datagram received by the responder thread.  Failures covered by
+            ``aspects.skip_packet_exceptions`` are logged and the datagram is skipped, so one bad
+            datagram does not end the responder thread.
+
+            :param from_endpoint: The address the datagram was received from.
+            :param msg_data: Raw message bytes received.
+        """
+        try:
+            reader = DnsInboundMessage(msg_data, source_endpoint=from_endpoint)
+            logger.debug("DnsServer: received from %s:\n%s", from_endpoint, reader)
+        except self._aspects.skip_packet_exceptions as perr:
+            logger.warning("DnsServer: skipped a datagram from %s that could not be processed: %r", from_endpoint, perr)
+
+        return
+
     def wait(self, timeout=None):
         """
             Blocks until the server stops running or until *timeout* expires.
@@ -183,9 +208,7 @@ class DnsServer:
                 while self._running:
                     msg_data, addr = sock.recvfrom(1024)
 
-                    reader = DnsInboundMessage(msg_data)
-
-                    print(reader)
+                    self._process_received_message(addr, msg_data)
 
             finally:
                 sock.close()
