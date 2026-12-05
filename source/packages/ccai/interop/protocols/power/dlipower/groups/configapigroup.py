@@ -87,9 +87,8 @@ class ConfigApiGroup(RestApiGroup):
         # Section 5.4.1 JSON is main interchange.
         # Can we send raw JSON value or object?
         
-        import json
         headers = {"Content-Type": "application/json"}
-        body_content = json.dumps(value)
+        body_content = value
         
         client.perform_call(leaf=leaf, method="PUT", params=None, body=body_content, headers=headers, exp_status=[200, 204], aspects=aspects)
         return True
@@ -116,9 +115,8 @@ class ConfigApiGroup(RestApiGroup):
                 "value": v
             })
             
-        import json
         headers = {"Content-Type": "application/json-patch+json"}
-        body_content = json.dumps(patch_ops)
+        body_content = patch_ops
         
         client.perform_call(leaf=leaf, method="PATCH", params=None, body=body_content, headers=headers, exp_status=[200, 204], aspects=aspects)
         return True

@@ -13,7 +13,10 @@ __credits__ = []
 
 from typing import Optional, Dict
 
+import inspect
+import re
 import shlex
+import subprocess
 
 # Import dependencies from ccai packages
 from ccai.interop.aspects import AspectsCmd, DEFAULT_CMD_ASPECTS, ActionPattern, LoggingPattern
@@ -22,36 +25,29 @@ from ccai.interop.interfaces.isystemcontext import ISystemContext
 # Import CommandResult from models module
 from ccai.interop.models.command.commandresult import CommandResult
 
+# The names a shell accepts for an environment variable assignment.
+REGEX_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 
 def _replace_cmd_aspects(base: AspectsCmd, **overrides) -> AspectsCmd:
     """
         Builds a new :class:`AspectsCmd` from an existing one with selected fields
         overridden. ``AspectsCmd`` is a :class:`Freezable` (immutable, not a dataclass),
         so ``dataclasses.replace`` cannot be used; this reconstructs the instance from
-        its current field values plus the overrides.
+        its current field values plus the overrides.  The fields are taken from the
+        :class:`AspectsCmd` constructor signature, so a field added later is carried over too.
 
         :param base: The :class:`AspectsCmd` whose values seed the new instance.
         :param overrides: Field values to override on the new instance.
 
         :returns: A new frozen :class:`AspectsCmd`.
     """
-    kwargs = {
-        "expected_status": base.expected_status,
-        "user": base.user,
-        "pty_params": base.pty_params,
-        "action_pattern": base.action_pattern,
-        "completion_timeout": base.completion_timeout,
-        "completion_interval": base.completion_interval,
-        "connection_timeout": base.connection_timeout,
-        "connection_interval": base.connection_interval,
-        "inactivity_timeout": base.inactivity_timeout,
-        "inactivity_interval": base.inactivity_interval,
-        "monitor_delay": base.monitor_delay,
-        "logging_pattern": base.logging_pattern,
-        "retry_logging_interval": base.retry_logging_interval,
-        "allowed_error_codes": base.allowed_error_codes,
-        "allowed_connection_exceptions": base.allowed_connection_exceptions,
-    }
+    kwargs = {}
+    for name, param in inspect.signature(AspectsCmd.__init__).parameters.items():
+        if name == "self" or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            continue
+        if hasattr(base, name):
+            kwargs[name] = getattr(base, name)
     kwargs.update(overrides)
     rtnval = AspectsCmd(**kwargs)
     return rtnval
@@ -112,7 +108,14 @@ class CommandBuilder:
             :param env: Dictionary of environment variables
             
             :returns: Self for method chaining
+
+            :raises ValueError: If a variable name is not a valid shell variable name.
         """
+        for key in env.keys():
+            if not isinstance(key, str) or REGEX_ENV_NAME.match(key) is None:
+                errmsg = "Invalid environment variable name {!r}; names must match {}.".format(key, REGEX_ENV_NAME.pattern)
+                raise ValueError(errmsg)
+
         if self._env is None:
             self._env = {}
         self._env.update(env)
@@ -209,7 +212,8 @@ class CommandBuilder:
             Constructs a shell command that handles:
             - Environment variable exports
             - Working directory changes  
-            - Privilege elevation via sudo
+            - Privilege elevation via sudo; the exported variables are passed through sudo's
+              environment reset with ``--preserve-env=<names>``
             - Proper shell escaping
             
             :returns: Complete shell command string ready for execution
@@ -228,7 +232,10 @@ class CommandBuilder:
         # Build the actual command with optional elevation
         command_args = self._args.copy()
         if self._elevated:
-            command_args = [self._sudo_path, "-n"] + command_args
+            sudo_args = [self._sudo_path, "-n"]
+            if self._env:
+                sudo_args.append("--preserve-env={}".format(",".join(self._env.keys())))
+            command_args = sudo_args + command_args
         
         # Add the command with proper shell escaping - each arg individually quoted
         command_str = " ".join(shlex.quote(arg) for arg in command_args)
@@ -290,18 +297,14 @@ class CommandBuilder:
             # - action_pattern: retry behavior  
             # - logging_pattern: logging behavior
             status, stdout, stderr = agent.run_cmd(command, aspects=aspects_to_use)
-        except Exception as e:
-            # Check if this was a timeout exception
-            # Different agents may raise different timeout exceptions
-            error_msg = str(e).lower()
-            if "timeout" in error_msg or "timed out" in error_msg:
-                timed_out = True
-                status = 124  # Standard timeout exit code
-                stdout = ""
-                stderr = f"Command timed out: {e}"
-            else:
-                # Re-raise non-timeout exceptions
-                raise
+        except (TimeoutError, subprocess.TimeoutExpired) as e:
+            # Only a timeout raised by the agent becomes a timed out result; every other error
+            # propagates.  (socket.timeout is TimeoutError; LocalCommandAgent raises a
+            # LocalCommandTimeoutError, which is both.)
+            timed_out = True
+            status = 124  # Standard timeout exit code
+            stdout = ""
+            stderr = f"Command timed out: {e}"
         
         # Calculate duration
         end_time = time.time()

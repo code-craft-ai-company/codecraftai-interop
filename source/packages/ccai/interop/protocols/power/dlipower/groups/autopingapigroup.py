@@ -76,9 +76,8 @@ class AutopingApiGroup(RestApiGroup):
         if item.outlets is not None:
              payload["outlets"] = item.outlets
              
-        import json
         headers = {"Content-Type": "application/json"}
-        body_content = json.dumps(payload)
+        body_content = payload
         
         client.perform_call(leaf=leaf, method="PUT", params=None, body=body_content, headers=headers, exp_status=[200, 204], aspects=aspects)
         return True

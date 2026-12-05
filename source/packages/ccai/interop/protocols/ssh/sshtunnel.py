@@ -16,12 +16,16 @@ from types import TracebackType
 import socket
 import select
 import threading
+import urllib.parse
 
 import paramiko
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
 logger = getEnhancedLogger()
+
+# How often the forwarding thread wakes up from accept() to check whether the tunnel is shutting down.
+ACCEPT_POLL_INTERVAL = 0.5
 
 
 class SshTunnel:
@@ -184,7 +188,13 @@ class SshTunnel:
             traffic over the SSH transport.
         """
         try:
-            while self._active:
+            # Poll accept() so the loop notices a shutdown promptly instead of blocking until the next
+            # connection arrives.  Accepted sockets are blocking again (no default socket timeout).
+            listen_socket = self._local_socket
+            if listen_socket is not None:
+                listen_socket.settimeout(ACCEPT_POLL_INTERVAL)
+
+            while self._active and listen_socket is not None:
                 try:
                     # Get transport each time to ensure it's still valid
                     transport = self._ssh_client.get_transport()
@@ -193,7 +203,7 @@ class SshTunnel:
                         break
                     
                     # Accept incoming connections
-                    conn, addr = self._local_socket.accept()
+                    conn, addr = listen_socket.accept()
                     logger.debug(f"Accepted connection from {addr} for tunnel to {self._remote_host}:{self._remote_port}")
                     
                     # Clean up finished connection threads before creating new ones
@@ -210,7 +220,10 @@ class SshTunnel:
                         self._connection_threads.append(conn_thread)
                     
                     conn_thread.start()
-                    
+
+                except socket.timeout:
+                    # No connection within the poll interval, check whether we are still active.
+                    continue
                 except socket.error as e:
                     # Socket errors during accept() are expected when shutting down
                     if self._active:
@@ -352,17 +365,21 @@ class SshTunnel:
         
         conn_str: str
 
-        # Build authentication part
+        # Build authentication part; the user information and the database name are percent-encoded
+        # so characters such as '@', ':' and '/' cannot change how the URL is split.
         auth_part = ""
         if username:
+            quoted_username = urllib.parse.quote(username, safe="")
             if password:
-                auth_part = f"{username}:{password}@"
+                quoted_password = urllib.parse.quote(password, safe="")
+                auth_part = f"{quoted_username}:{quoted_password}@"
             else:
-                auth_part = f"{username}@"
+                auth_part = f"{quoted_username}@"
         
         # Build connection string
         if database:
-            conn_str = f"{db_type}://{auth_part}{base_url}/{database}"
+            quoted_database = urllib.parse.quote(database, safe="")
+            conn_str = f"{db_type}://{auth_part}{base_url}/{quoted_database}"
         elif auth_part or db_type != 'postgresql':
             # Include protocol if we have auth or non-default db_type
             conn_str = f"{db_type}://{auth_part}{base_url}"

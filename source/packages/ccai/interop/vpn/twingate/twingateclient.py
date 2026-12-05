@@ -128,6 +128,13 @@ class TwingateClient:
             Register the connector with the Twingate network and start its
             service unit.
 
+            Both connector tokens are passed to ``twingate-connector setup``
+            on the command line, whether or not a file operator was supplied.
+            They are visible in the process list of the host (``ps``,
+            ``/proc/<pid>/cmdline``) for as long as the command runs, and to
+            anything that records the argv the command runner is given. See
+            :func:`compose_setup_argv`.
+
             :param authkey: Combined ``"<access-token>:<refresh-token>"``
                 connector token bundle.
             :param hostname: Optional hostname to register with the control

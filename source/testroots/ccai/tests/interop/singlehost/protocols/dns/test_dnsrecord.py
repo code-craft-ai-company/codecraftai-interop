@@ -78,3 +78,17 @@ def test_suppressed_by_answer_and_message():
 
     msg = DummyMsg([rec2])
     testbase.assert_equal(rec1.suppressed_by(msg), True)
+
+
+def test_record_expires_with_default_now():
+    """
+        MYT-726: is_expired()/is_stale() without 'now' compare against the current time in milliseconds.
+    """
+    record = DnsRecord("host.local.", DnsRecordType.A, DnsRecordClass.IN, 1)
+    testbase.assert_equal((record.is_expired(None), record.is_stale(None)), (False, False))
+    # Backdate the record by one hour (markers are in milliseconds).
+    record._updated -= 3600 * 1000
+    record._when_expires -= 3600 * 1000
+    record._when_stale -= 3600 * 1000
+    testbase.assert_equal((record.is_expired(None), record.is_stale(None)), (True, True))
+    return

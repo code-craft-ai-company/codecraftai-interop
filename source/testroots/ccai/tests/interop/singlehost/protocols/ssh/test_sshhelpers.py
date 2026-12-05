@@ -1,7 +1,10 @@
 import os
 import tempfile
+import threading
+import time
 
 import ccai.testbase as testbase
+from ccai.errors.exceptions import ProtocolError
 from ccai.testbase.mocking import create_module_patch
 from ccai.interop.protocols.ssh import sshhelpers
 from ccai.interop.protocols.ssh.sshhelpers import (
@@ -143,4 +146,138 @@ def test_primitive_file_pull_and_push():
         testbase.assert_equal(outdata, "content")
         testbase.assert_equal(calls[0][0], "cat remote")
         testbase.assert_equal(calls[1][0], "cat > remote")
+    return
+
+
+class ScriptedChannel:
+    """
+        Stand-in for a paramiko interactive channel: real BufferedPipe objects for stdout and stderr,
+        fed by a scripted list of (delay_seconds, bytes) chunks once the command is sent.
+    """
+
+    def __init__(self, script):
+        self.in_buffer = sshhelpers.paramiko.buffered_pipe.BufferedPipe()
+        self.in_stderr_buffer = sshhelpers.paramiko.buffered_pipe.BufferedPipe()
+        self.sent = []
+        self._script = script
+
+    def sendall(self, data):
+        self.sent.append(data)
+        script = self._script
+        self._script = []
+
+        def feed():
+            for delay, chunk in script:
+                time.sleep(delay)
+                self.in_buffer.feed(chunk)
+
+        threading.Thread(target=feed, daemon=True).start()
+
+
+def test_interactive_command_is_not_slowed_by_stderr_polling():
+    """
+        MYT-039: a command whose output and prompt arrive at once returns without waiting on the
+        (always empty) stderr pipe of the pty channel.
+    """
+    chan = ScriptedChannel([(0, b"true\r\n" + INTERACTIVE_PROMPT_BYTES)])
+    start = time.time()
+    ssh_execute_command_in_channel(chan, "true", read_timeout=2, inactivity_timeout=10, status_check=True)
+    elapsed = time.time() - start
+    testbase.assert_true(elapsed < 1.5, "a command that answered at once took %.1fs" % elapsed)
+    return
+
+
+def test_interactive_command_silent_longer_than_read_timeout_is_not_cut_off():
+    """
+        MYT-039: a command may stay silent for longer than read_timeout; only inactivity_timeout ends the wait.
+    """
+    command = "sleep 3; echo done"
+    chan = ScriptedChannel([(0, command.encode() + b"\r\n"), (3.0, b"done\r\n" + INTERACTIVE_PROMPT_BYTES)])
+    result = ssh_execute_command_in_channel(chan, command, read_timeout=0.5, inactivity_timeout=10, status_check=True)
+    testbase.assert_equal(result, (0, "done", ""))
+    return
+
+
+def test_interactive_command_inactivity_timeout_raises():
+    """
+        MYT-039: a command that never returns to the prompt raises TimeoutError after inactivity_timeout.
+    """
+    chan = ScriptedChannel([(0, b"sleep 100\r\n")])
+    raised = False
+    start = time.time()
+    try:
+        ssh_execute_command_in_channel(chan, "sleep 100", read_timeout=0.2, inactivity_timeout=1, status_check=True)
+    except TimeoutError:
+        raised = True
+    elapsed = time.time() - start
+    testbase.assert_true(raised, "no TimeoutError for a command that never returned to the prompt")
+    testbase.assert_true(elapsed < 3.0, "the inactivity timeout of 1s took %.1fs" % elapsed)
+    return
+
+
+def test_exit_status_parsed_through_bracketed_paste_sequences():
+    """
+        MYT-040: bash >= 5.1 on a vt100 pty wraps every command in bracketed paste mode switches.
+    """
+    chan = ScriptedChannel([(0, b"echo $?\r\n\x1b[?2004l\r0\r\n\x1b[?2004h" + INTERACTIVE_PROMPT_BYTES)])
+    status = sshhelpers._get_exit_status_in_channel(chan, read_timeout=0.2, inactivity_timeout=10,
+                                                    inactivity_interval=0.1, chunk_size=1024)
+    testbase.assert_equal(status, 0)
+    return
+
+
+def test_interactive_output_drops_bracketed_paste_sequences():
+    """
+        MYT-040: the bracketed paste mode switches are not part of the command output.
+    """
+    chan = ScriptedChannel([(0, b"true\r\n\x1b[?2004l\r\x1b[?2004h" + INTERACTIVE_PROMPT_BYTES)])
+    result = ssh_execute_command_in_channel(chan, "true", read_timeout=0.2, inactivity_timeout=10, status_check=True)
+    testbase.assert_equal(result, (0, "", ""))
+    return
+
+
+def test_unparsable_exit_status_raises():
+    """
+        MYT-039/MYT-040: an exit status that cannot be read is an error, not status 1.
+    """
+    chan = ScriptedChannel([(0, b"echo $?\r\nnot-a-number\r\n" + INTERACTIVE_PROMPT_BYTES)])
+    raised = False
+    try:
+        sshhelpers._get_exit_status_in_channel(chan, read_timeout=0.2, inactivity_timeout=10,
+                                               inactivity_interval=0.1, chunk_size=1024)
+    except ProtocolError:
+        raised = True
+    testbase.assert_true(raised, "an unparsable exit status did not raise ProtocolError")
+    return
+
+
+def test_primitive_listing_with_fifo_and_socket_entries_parses():
+    """
+        MYT-344: FIFO, socket and other entry types do not make the listing raise.
+    """
+    listing = "\n".join([
+        "total 8",
+        "drwxr-xr-x  2 root root 4096 Dec  4 10:00 .",
+        "drwxr-xr-x 20 root root 4096 Dec  4 10:00 ..",
+        "prw-------  1 root root    0 Dec  4 10:00 initctl",
+        "srw-rw-rw-  1 root root    0 Dec  4 10:00 docker.sock",
+        "?rw-rw-rw-  1 root root    0 Dec  4 10:00 oddity",
+        "-rw-r--r--  1 root root   12 Dec  4 10:00 utmp",
+    ])
+    entries = primitive_parse_directory_listing("/run", listing)
+    testbase.assert_equal(sorted(entries.keys()), ["docker.sock", "initctl", "oddity", "utmp"])
+    testbase.assert_equal(entries["initctl"]["type"], "fifo")
+    testbase.assert_equal(entries["docker.sock"]["type"], "socket")
+    testbase.assert_equal(entries["oddity"]["type"], "unknown")
+    return
+
+
+def test_redecode_output_selects_the_error_handler():
+    """
+        MYT-345: output decoded with 'surrogateescape' can be re-decoded with the handler the aspects select.
+    """
+    text = b"ok\xff\xfe".decode("utf-8", "surrogateescape")
+    testbase.assert_equal(sshhelpers.redecode_output(text, "surrogateescape"), text)
+    testbase.assert_equal(sshhelpers.redecode_output(text, "replace"), "ok��")
+    testbase.assert_equal(text.encode("utf-8", "surrogateescape"), b"ok\xff\xfe")
     return

@@ -1,4 +1,6 @@
 
+import logging
+
 import ccai.testbase as testbase
 from ccai.credentials.sshcredential import SshCredential
 from ccai.interop.protocols.ssh import sshbase
@@ -87,4 +89,31 @@ def test_ssh_execute_command_passes_parameters():
         result = ssh._ssh_execute_command("runner", "cmd", pty_params={"a":1}, inactivity_timeout=10, inactivity_interval=2, chunk_size=64)
         exec_patch.assert_called_once_with("runner", "cmd", pty_params={"a":1}, inactivity_timeout=10, inactivity_interval=2, chunk_size=64)
         testbase.assert_equal(result, (1, "o", "e"))
+    return
+
+
+class CaptureHandler(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def test_log_command_result_logs_failure_for_integer_expected_status():
+    """
+        MYT-728: a failed command is logged at ERROR when exp_status is an int, as it is for a sequence.
+    """
+    ssh = create_ssh()
+    handler = CaptureHandler()
+    sshbase.logger.addHandler(handler)
+    try:
+        ssh._log_command_result("false", 1, "", "", 0, LoggingPattern.FAILURE_ONLY)
+        ssh._log_command_result("false", 1, "", "", [0], LoggingPattern.FAILURE_ONLY)
+        ssh._log_command_result("true", 0, "", "", 0, LoggingPattern.FAILURE_ONLY)
+    finally:
+        sshbase.logger.removeHandler(handler)
+    levels = [rec.levelname for rec in handler.records]
+    testbase.assert_equal(levels, ["ERROR", "ERROR"])
     return

@@ -24,6 +24,7 @@ from ccai.interop.protocols.dns.dnsconst import (
     DnsRecordType,
     DnsRecordClass,
     DNS_COMP_MASK,
+    DNS_MAX_COMPRESSION_HOPS,
     DNS_OFFSET_MASK
 )
 
@@ -87,7 +88,8 @@ class DnsInboundMessage:
 
             self._valid = True
 
-        except (IndexError, struct.error, DnsDecodeError):
+        except (IndexError, struct.error, ValueError, DnsDecodeError):
+            # A malformed packet (UnicodeDecodeError is a ValueError) yields valid == False.
             logger.error('Choked at offset %d while unpacking %r', self._offset, data, exc_info=True)
 
         return
@@ -344,8 +346,8 @@ class DnsInboundMessage:
                 )
 
             elif rtype == DnsRecordType.HINFO:
-                host_cpu = self._read_string().decode('utf-8')
-                host_os = self._read_string().decode('utf-8')
+                host_cpu = self._read_string().decode('utf-8', 'replace')
+                host_os = self._read_string().decode('utf-8', 'replace')
 
                 rec = DnsHostInfo(
                     domain,
@@ -391,7 +393,7 @@ class DnsInboundMessage:
         return result
 
 
-    def _read_name_at_offset(self, start: int, cursor: int, followed: List[int]) -> str:
+    def _read_name_at_offset(self, start: int, cursor: int, followed: List[int]) -> Tuple[str, int]:
         """
             Reads a domain name component starting at the specified offset.
 
@@ -467,11 +469,19 @@ class DnsInboundMessage:
                     err_msg = os.linesep.join(err_msg_lines)
                     raise DnsDecodeError(err_msg)
 
-                followed.append(offset_ptr)
-                comp_val, _ = self._read_name_at_offset(start, offset_ptr, followed)
-                result = f"{result}{comp_val}"
+                if len(followed) >= DNS_MAX_COMPRESSION_HOPS:
+                    err_msg_lines = [
+                        f"DnsInboundMessage[{self._source}] Too many name compression pointers.",
+                        f"    NAME START: {start}",
+                        f"    MAX HOPS: {DNS_MAX_COMPRESSION_HOPS}"
+                    ]
+                    err_msg = os.linesep.join(err_msg_lines)
+                    raise DnsDecodeError(err_msg)
 
-                break  # Once we hit a pointer, then that is the end of the name
+                # Follow the pointer iteratively (a recursive walk lets a crafted packet exhaust the
+                # interpreter stack); once a pointer has been followed no more bytes are consumed.
+                followed.append(offset_ptr)
+                cursor = offset_ptr
 
             else:
                 err_msg_lines = [

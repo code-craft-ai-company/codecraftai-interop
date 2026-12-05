@@ -6,8 +6,11 @@ from ccai.interop.aspects import AspectsCmd
 from ccai.interop.protocols.ssh.sshbase import SshBase
 from ccai.interop.protocols.ssh import sshsession
 from ccai.testbase.mocking import create_class_patch, create_module_patch
+from ccai.errors.exceptions import SkipError
 import paramiko
 import socket
+
+from ccai.testshared.fakes.loopback_sshd import LOOPBACK_SSHD_SUPPORTED, LoopbackSshServer
 
 
 class DummyClient:
@@ -269,4 +272,84 @@ def test_ssh_execute_command_non_interactive() -> None:
             status, stdout, _ = session._ssh_execute_command(client, "cmd")
     testbase.assert_equal(status, 1)
     testbase.assert_equal(stdout, "out")
+    return
+
+
+# ----------------------------------------------------------------------------------------------
+# Loopback tests: an in-process paramiko server on 127.0.0.1 (see ccai.testshared.fakes.loopback_sshd).
+# ----------------------------------------------------------------------------------------------
+LOOPBACK_ASPECTS = AspectsCmd(inactivity_timeout=30, completion_timeout=60)
+
+
+def _loopback_cred(username="tester", password="pw"):
+    rtnval = SshCredential(identifier=username, categories=["ssh"], username=username, password=password)
+    return rtnval
+
+
+def _require_loopback_sshd():
+    if not LOOPBACK_SSHD_SUPPORTED:
+        raise SkipError("The loopback SSH server needs a POSIX host (pty).")
+    return
+
+
+def test_session_user_credential_is_used_to_authenticate() -> None:
+    """
+        MYT-346: a session created with session_user authenticates with that user's credential.
+    """
+    _require_loopback_sshd()
+    users = {"tester": "pw", "admin": "apw"}
+    with LoopbackSshServer(users=users) as srv:
+        session = SshSession("127.0.0.1", _loopback_cred(), users={"admin": _loopback_cred("admin", "apw")}, port=srv.port,
+                             session_user="admin", verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
+        with session:
+            session.run_cmd("true", aspects=LOOPBACK_ASPECTS)
+        authenticated = list(srv.authenticated_users)
+    testbase.assert_equal(authenticated, ["admin"])
+    return
+
+
+def test_first_interactive_command_returns_its_own_output() -> None:
+    """
+        MYT-347: the interactive initialisation waits for the new prompt, not the tty echo of 'export PS1=',
+        so every command reads its own output.
+    """
+    _require_loopback_sshd()
+    with LoopbackSshServer() as srv:
+        session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
+                             verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
+        with session:
+            first = session.run_cmd("echo first", aspects=LOOPBACK_ASPECTS)
+            second = session.run_cmd("echo second", aspects=LOOPBACK_ASPECTS)
+            failed = session.run_cmd("false", exp_status=1, aspects=LOOPBACK_ASPECTS)
+    testbase.assert_equal(first, (0, "first", ""))
+    testbase.assert_equal(second, (0, "second", ""))
+    testbase.assert_equal(failed, (1, "", ""))
+    return
+
+
+def test_interactive_session_on_default_vt100_pty() -> None:
+    """
+        MYT-040: on paramiko's default vt100 pty (bracketed paste mode in bash >= 5.1) status and output
+        are read correctly.
+    """
+    _require_loopback_sshd()
+    with LoopbackSshServer() as srv:
+        session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True,
+                             verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
+        with session:
+            result = session.run_cmd("true", aspects=LOOPBACK_ASPECTS)
+            echoed = session.run_cmd("echo hello", aspects=LOOPBACK_ASPECTS)
+    testbase.assert_equal(result, (0, "", ""))
+    testbase.assert_equal(echoed, (0, "hello", ""))
+    return
+
+
+def test_contains_interactive_prompt_ignores_the_ps1_echo() -> None:
+    """
+        MYT-347: the echo of 'export PS1=<prompt>' does not count as the prompt.
+    """
+    echo_only = b"$ export PS1=" + INTERACTIVE_PROMPT.encode() + b"\r\n"
+    testbase.assert_equal(SshSession._contains_interactive_prompt(echo_only), False)
+    testbase.assert_equal(SshSession._contains_interactive_prompt(echo_only + INTERACTIVE_PROMPT.encode()), True)
+    testbase.assert_equal(SshSession._contains_interactive_prompt(INTERACTIVE_PROMPT.encode()), True)
     return

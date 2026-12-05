@@ -32,6 +32,12 @@ from ccai.xmodules.xconvert import safe_as_bytes, safe_as_str
 from ccai.interop.agents.serialagentbase import SerialAgentBase
 
 
+class TcpSerialTimeoutError(TimeoutError):
+    """
+        Raised when the console does not return to the expected prompt within the timeout.
+    """
+
+
 class TcpSerialBase(SerialAgentBase):
     """
         Base class for TCP serial implementations.
@@ -39,6 +45,15 @@ class TcpSerialBase(SerialAgentBase):
 
     SERIAL_PROMPT = b"@@@&@@@&"  # We use a special prompt that is not likely to occur in our serial output
     NORMAL_PROMPT = b"#"
+
+    # The shell variable that holds the console's own PS1 while our prompt is in place, so the
+    # prompt is restored on the device without round-tripping its text.
+    SAVED_PROMPT_VARIABLE = b"CCAI_TNOLDPS1"
+
+    # Creates a private stderr capture file per command (mktemp honours TMPDIR) instead of a fixed,
+    # shared path; the file is removed when its content has been read.
+    STDERR_SETUP_COMMAND = b"export TNSTDERR=$(mktemp)\n"
+    STDERR_READ_COMMAND = b"cat $TNSTDERR; rm -f $TNSTDERR\n"
 
     def __init__(
         self, host: str, port: int, called_id: Optional[str]=None, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS
@@ -71,13 +86,14 @@ class TcpSerialBase(SerialAgentBase):
 
         tnconn = telnetlib.Telnet(host=self._host, port=self._port)
 
+        # An idle console may print nothing until it receives a line, so the first read may time out.
         tnconn.read_until(self.NORMAL_PROMPT, self._aspects.inactivity_timeout)
 
         tnconn.write(b"\n")
-        tnconn.read_until(self.NORMAL_PROMPT, self._aspects.inactivity_timeout)
+        self._read_until_prompt(tnconn, self.NORMAL_PROMPT, self._aspects.inactivity_timeout, "the console prompt")
 
-        tnconn.write(b"echo $PS1\n")
-        ps1_out = tnconn.read_until(self.NORMAL_PROMPT, self._aspects.inactivity_timeout)
+        tnconn.write(b'echo "$PS1"\n')
+        ps1_out = self._read_until_prompt(tnconn, self.NORMAL_PROMPT, self._aspects.inactivity_timeout, "the console prompt")
         
         # Safely extract the original prompt with bounds checking
         ps1_lines = ps1_out.splitlines(False)
@@ -87,19 +103,100 @@ class TcpSerialBase(SerialAgentBase):
             # Fallback to default prompt if we can't extract it
             self._original_prompt = self.NORMAL_PROMPT
 
-        tnconn.write(b'export PS1="' + self.SERIAL_PROMPT + b'"\n')
+        tnconn.write(self.SAVED_PROMPT_VARIABLE + b'="$PS1"; export PS1="' + self.SERIAL_PROMPT + b'"\n')
 
-        tnconn.read_until(self.SERIAL_PROMPT, self._aspects.inactivity_timeout) # Read the echo of our export command
-        tnconn.read_until(self.SERIAL_PROMPT, self._aspects.inactivity_timeout) # Read the actual prompt we set
+        # Read the echo of our export command, then the actual prompt we set
+        self._read_until_prompt(tnconn, self.SERIAL_PROMPT, self._aspects.inactivity_timeout, "the echo of the prompt change")
+        self._read_until_prompt(tnconn, self.SERIAL_PROMPT, self._aspects.inactivity_timeout, "the serial prompt")
         return tnconn
+
+    def _read_until_prompt(self, tnconn: telnetlib.Telnet, prompt: bytes, timeout: float, what_for: str) -> bytes:
+        """
+            Reads until ``prompt`` and raises when the read ended because the timeout expired.
+
+            :param tnconn: The telnet connection to read from.
+            :param prompt: The prompt that ends the read.
+            :param timeout: The time in seconds to wait for the prompt.
+            :param what_for: A description of what is being waited for, for the error message.
+
+            :returns: The data read, ending with ``prompt``.
+
+            :raises TcpSerialTimeoutError: If the prompt was not received within ``timeout``.
+        """
+        data = tnconn.read_until(prompt, timeout)
+        if not data.endswith(prompt):
+            errmsg = "Timeout after {} seconds waiting for {} from {}:{}. prompt={!r} received={!r}".format(
+                timeout, what_for, self._host, self._port, prompt, data)
+            raise TcpSerialTimeoutError(errmsg)
+        return data
+
+    def _run_cmd_on_connection(self, tnconn: telnetlib.Telnet, command: str, aspects: AspectsCmd) -> Tuple[int, str, str]:
+        """
+            Runs a command on a connection whose prompt is the serial prompt.
+
+            :param tnconn: The telnet connection to run the command on.
+            :param command: The command to run.
+            :param aspects: The run aspects to use when running the command.
+
+            :returns: The status, stdout and stderr from the command that was run.
+
+            :raises TcpSerialTimeoutError: If the command does not return to the prompt within
+                                           ``aspects.completion_timeout``; the command is interrupted
+                                           with Ctrl-C and the connection resynchronised first.
+        """
+        command_line = safe_as_bytes("%s 2> $TNSTDERR\n" % command)
+
+        tnconn.write(self.STDERR_SETUP_COMMAND)
+        tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
+
+        tnconn.write(command_line)
+        stdout_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.completion_timeout)
+        if not stdout_raw.endswith(self.SERIAL_PROMPT):
+            # The command is still running: interrupt it and wait for the prompt so the connection is
+            # in a known state, then report the timeout.
+            tnconn.write(b"\x03")
+            tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
+            tnconn.write(b"rm -f $TNSTDERR\n")
+            tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
+            errmsg_lines = [
+                "The command did not complete within {} seconds and was interrupted.".format(aspects.completion_timeout),
+                "CMD: {}".format(command),
+                "OUTPUT: {!r}".format(stdout_raw)
+            ]
+            raise TcpSerialTimeoutError("\n".join(errmsg_lines))
+
+        tnconn.write(b"echo $?\n")
+        status_raw = self._read_until_prompt(tnconn, self.SERIAL_PROMPT, aspects.inactivity_timeout, "the exit status")
+
+        # Safely extract the status with bounds checking
+        status_lines = status_raw.splitlines(False)
+        if len(status_lines) > 1:
+            status_bytes = status_lines[1]
+        else:
+            raise RuntimeError(f"Unable to read exit status from telnet response: {status_raw}")
+
+        tnconn.write(self.STDERR_READ_COMMAND)
+        stderr_raw = self._read_until_prompt(tnconn, self.SERIAL_PROMPT, aspects.inactivity_timeout, "the error output")
+
+        stdout = "\n".join(safe_as_str(stdout_raw).splitlines(False)[1:-1])
+        stderr = "\n".join(safe_as_str(stderr_raw).splitlines(False)[1:-1])
+
+        try:
+            status = int(status_bytes)
+        except ValueError:
+            raise RuntimeError(f"Unable to parse exit status as integer: {status_bytes}")
+
+        return status, stdout, stderr
 
     def _restore_prompt(self, tnconn: telnetlib.Telnet) -> None:
         """
             Restores the shell prompt after a telnet session.
         """
         if self._original_prompt is not None:
-            tnconn.write(b'export PS1="' + self._original_prompt + b'"\n')
-            tnconn.read_until(self._original_prompt, timeout=self._aspects.inactivity_timeout)
+            # Restore from the copy saved on the device: re-typing the prompt text would let the shell
+            # expand it again (a '\$' inside double quotes loses its backslash).
+            tnconn.write(b'export PS1="$' + self.SAVED_PROMPT_VARIABLE + b'"; unset ' + self.SAVED_PROMPT_VARIABLE + b'\n')
+            tnconn.read_until(self.NORMAL_PROMPT, timeout=self._aspects.inactivity_timeout)
         return
 
 
@@ -189,35 +286,7 @@ class TcpSerialSession(TcpSerialBase):
         if self._telnet_conn is None:
             self._telnet_conn = self._create_connection()
 
-        command = safe_as_bytes("%s 2> $TNSTDERR\n" % command)
-
-        tnconn = self._telnet_conn
-        tnconn.write(b"export TNSTDERR=/tmp/tnstderr\n")
-        tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
-
-        tnconn.write(command)
-        stdout_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.completion_timeout)
-
-        tnconn.write(b"echo $?\n")
-        status_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
-        
-        # Safely extract the status with bounds checking
-        status_lines = status_raw.splitlines(False)
-        if len(status_lines) > 1:
-            status_bytes = status_lines[1]
-        else:
-            raise RuntimeError(f"Unable to read exit status from telnet response: {status_raw}")
-
-        tnconn.write(b"cat $TNSTDERR\n")
-        stderr_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
-
-        stdout = "\n".join(safe_as_str(stdout_raw).splitlines(False)[1:-1])
-        stderr = "\n".join(safe_as_str(stderr_raw).splitlines(False)[1:-1])
-        
-        try:
-            status = int(status_bytes)
-        except ValueError:
-            raise RuntimeError(f"Unable to parse exit status as integer: {status_bytes}")
+        status, stdout, stderr = self._run_cmd_on_connection(self._telnet_conn, command, aspects)
 
         return status, stdout, stderr
 
@@ -354,36 +423,9 @@ class TcpSerialAgent(TcpSerialBase):
         stdout = None
         stderr = None
 
-        command = safe_as_bytes("%s 2> $TNSTDERR\n" % command)
-
         tnconn = self._create_connection()
         try:
-            tnconn.write(b"export TNSTDERR=/tmp/tnstderr\n")
-            tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
-
-            tnconn.write(command)
-            stdout_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.completion_timeout)
-
-            tnconn.write(b"echo $?\n")
-            status_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
-            
-            # Safely extract the status with bounds checking
-            status_lines = status_raw.splitlines(False)
-            if len(status_lines) > 1:
-                status_bytes = status_lines[1]
-            else:
-                raise RuntimeError(f"Unable to read exit status from telnet response: {status_raw}")
-
-            tnconn.write(b"cat $TNSTDERR\n")
-            stderr_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
-
-            stdout = "\n".join(safe_as_str(stdout_raw).splitlines(False)[1:-1])
-            stderr = "\n".join(safe_as_str(stderr_raw).splitlines(False)[1:-1])
-            
-            try:
-                status = int(status_bytes)
-            except ValueError:
-                raise RuntimeError(f"Unable to parse exit status as integer: {status_bytes}")
+            status, stdout, stderr = self._run_cmd_on_connection(tnconn, command, aspects)
         finally:
             if tnconn is not None:
                 self._restore_prompt(tnconn)

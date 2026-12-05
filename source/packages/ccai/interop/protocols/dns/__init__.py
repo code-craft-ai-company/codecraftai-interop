@@ -11,6 +11,10 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
+from ccai.interop.protocols.dns.aspectsdnsreceiver import (
+    AspectsDnsReceiver,
+    DEFAULT_DNS_RECEIVER_ASPECTS,
+)
 from ccai.interop.protocols.dns.aspectsoverlaydns import (
     AspectsOverlayDNS,
     DEFAULT_OVERLAY_DNS_ASPECTS,

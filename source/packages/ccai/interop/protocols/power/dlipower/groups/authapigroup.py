@@ -12,7 +12,6 @@ __credits__ = []
 
 from typing import List, Optional, TYPE_CHECKING
 
-import json
 import requests
 
 
@@ -106,7 +105,7 @@ class AuthApiGroup(RestApiGroup):
              payload["is_admin"] = user.is_admin
 
         headers = {"Prefer": "return=representation", "Content-Type": "application/json"}
-        body_content = json.dumps(payload)
+        body_content = payload
         
         resp: requests.Response = client.perform_call(leaf=leaf, method="POST", params=None, body=body_content, headers=headers, exp_status=201, aspects=aspects)
         
@@ -151,7 +150,7 @@ class AuthApiGroup(RestApiGroup):
              data["old_password"] = old_password
              
         headers = {"Content-Type": "application/json"}
-        body_content = json.dumps(data)
+        body_content = data
              
         client.perform_call(leaf=leaf, method="PATCH", params=None, body=body_content, headers=headers, exp_status=[200, 204], aspects=aspects)
         return True

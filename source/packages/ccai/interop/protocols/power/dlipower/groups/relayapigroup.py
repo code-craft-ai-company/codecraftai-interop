@@ -121,32 +121,11 @@ class RelayApiGroup(RestApiGroup):
         leaf = f"restapi/relay/outlets/{index}/state/"
         client: "DliPowerRestClient" = self.client
         
-        # Spec 237 uses x-www-form-urlencoded: value=false
-        # But section 5.4.1 says JSON is main interchange.
-        # We can probably PUT true/false as JSON.
-        
-        # Note: 'body' arg in perform_call is usually for data, 'json' is not explicitly an arg to perform_call based on my memory of step 182.
-        # Step 182: def perform_call(self, ... body: Union[Dict[str, str], None], ...
-        # But RestClientBase generally uses requests. 
-        # Wait, step 182 perform_call does:
-        # req = Request(method=method, url=call_url, headers=headers, params=params, data=body)
-        # It doesn't seem to have a 'json' parameter.
-        # So I have to manually serialize to JSON or allow 'body' to be passed as data=body.
-        # BUT if I want to send JSON I should probably use the json= parameter of request if exposed? 
-        # It is NOT exposed in perform_call signature in Step 182.
-        
-        # I need to set Content-Type header to application/json and dump to string?
-        # Or does DliPowerRestClient or RestClientBase handle json?
-        # Looking at authenticate, it sets headers manually.
-        
-        # Oh, `data=body` in Request.
-        # If I want to send JSON, I should json.dumps it and set header.
-        
+        # The state is sent as the JSON constant true/false (vendor spec 5.4.1/5.4.2 distinguishes the
+        # string "false" from the constant false); perform_call JSON-encodes the body once.
         headers = {"Content-Type": "application/json"}
-        import json
-        body_content = json.dumps(state) 
-        # Actually state is bool, so dumps("true") -> "true".
-        
+        body_content = state
+
         client.perform_call(leaf=leaf, method="PUT", params=None, body=body_content, headers=headers, exp_status=[200, 204, 207], aspects=aspects)
         return True
 
