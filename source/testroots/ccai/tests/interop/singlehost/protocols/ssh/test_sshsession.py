@@ -6,11 +6,13 @@ from ccai.interop.aspects import AspectsCmd
 from ccai.interop.protocols.ssh.sshbase import SshBase
 from ccai.interop.protocols.ssh import sshsession
 from ccai.testbase.mocking import create_class_patch, create_module_patch
-from ccai.errors.exceptions import SkipError
+from ccai.errors.exceptions import SemanticError, SkipError
 import paramiko
 import socket
 
 from ccai.testshared.fakes.loopback_sshd import LOOPBACK_SSHD_SUPPORTED, LoopbackSshServer
+from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, FakeExecClient
+from ccai.interop.protocols.ssh.sshagent import SshAgent
 
 
 class DummyClient:
@@ -352,4 +354,108 @@ def test_contains_interactive_prompt_ignores_the_ps1_echo() -> None:
     testbase.assert_equal(SshSession._contains_interactive_prompt(echo_only), False)
     testbase.assert_equal(SshSession._contains_interactive_prompt(echo_only + INTERACTIVE_PROMPT.encode()), True)
     testbase.assert_equal(SshSession._contains_interactive_prompt(INTERACTIVE_PROMPT.encode()), True)
+    return
+
+
+
+# ----------------------------------------------------------------------------------------------
+# W10 (MYT-684, MYT-007): SshSession.run_cmd(stdin=...)
+# ----------------------------------------------------------------------------------------------
+STDIN_SECRET = "s3cr3t-session-pw"
+
+
+def test_run_cmd_passes_stdin_to__run_cmd() -> None:
+    session = make_session()
+    session._ssh_runner = object()
+    called = []
+
+    def run(runner, command, exp_status=0, user=None, pty_params=None, aspects=None, *, stdin=None):
+        called.append((runner, command, stdin))
+        return 0, "", ""
+
+    session._run_cmd = run
+    session.run_cmd("sudo -S -v", stdin=STDIN_SECRET + "\n")
+    testbase.assert_equal(called, [(session._ssh_runner, "sudo -S -v", STDIN_SECRET + "\n")])
+    return
+
+
+def test_non_interactive_session_writes_stdin_to_an_exec_channel() -> None:
+    session = make_session(interactive=False)
+    channel = FakeExecChannel()
+    session._ssh_runner = FakeExecClient(channel)
+    status, stdout, _ = session.run_cmd("cat", stdin=STDIN_SECRET + "\n",
+                                        aspects=AspectsCmd(inactivity_timeout=5, inactivity_interval=0.01))
+    testbase.assert_equal(status, 0)
+    testbase.assert_equal(stdout, STDIN_SECRET + "\n")
+    testbase.assert_equal(bytes(channel.sent), (STDIN_SECRET + "\n").encode("utf-8"))
+    testbase.assert_equal(channel.write_shut, True)
+    return
+
+
+def test_interactive_session_refuses_stdin() -> None:
+    session = make_session(interactive=True)
+    chan = DummyChannel()
+    session._ssh_runner = chan
+    raised = None
+    with create_module_patch(sshsession, "ssh_execute_command_in_channel") as ceic:
+        ceic.configure(return_value=(0, "", ""))
+        try:
+            session.run_cmd("sudo -S -v", stdin=STDIN_SECRET)
+        except SemanticError as xcpt:
+            raised = xcpt
+        testbase.assert_equal(ceic.call_count, 0)
+    testbase.assert_true(raised is not None, "stdin on an interactive session was not refused")
+    testbase.assert_true("interactive" in str(raised), "unclear error: %s" % raised)
+    testbase.assert_true(STDIN_SECRET not in str(raised), "the error shows the stdin")
+    testbase.assert_equal(chan.calls, [])
+    return
+
+
+def test_interactive_session_execute_never_drops_stdin() -> None:
+    session = make_session(interactive=True)
+    raised = False
+    with create_module_patch(sshsession, "ssh_execute_command_in_channel") as ceic:
+        ceic.configure(return_value=(0, "", ""))
+        try:
+            session._ssh_execute_command(object(), "sudo -S -v", stdin=STDIN_SECRET)
+        except SemanticError:
+            raised = True
+        testbase.assert_equal(ceic.call_count, 0)
+    testbase.assert_equal(raised, True)
+    return
+
+
+def test_loopback_session_and_basis_session_run_cmd_with_stdin() -> None:
+    """
+        The consumer pattern: agent.open_session(basis_session=...) used as a context manager, then
+        run_cmd(..., stdin=...) on its exec channels.
+    """
+    _require_loopback_sshd()
+    with LoopbackSshServer() as srv:
+        agent = SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
+        with agent.open_session() as session:
+            first = session.run_cmd("cat", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
+            with agent.open_session(basis_session=session) as derived:
+                second = derived.run_cmd("IFS= read -r line; echo \"got ${#line}\"", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
+            third = session.run_cmd("echo after", aspects=LOOPBACK_ASPECTS)
+    testbase.assert_equal(first, (0, STDIN_SECRET + "\n", ""))
+    testbase.assert_equal(second, (0, "got %d\n" % len(STDIN_SECRET), ""))
+    testbase.assert_equal(third, (0, "after\n", ""))
+    return
+
+
+def test_loopback_interactive_session_refuses_stdin_and_stays_usable() -> None:
+    _require_loopback_sshd()
+    with LoopbackSshServer() as srv:
+        session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
+                             verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
+        with session:
+            raised = False
+            try:
+                session.run_cmd("cat", stdin=STDIN_SECRET, aspects=LOOPBACK_ASPECTS)
+            except SemanticError:
+                raised = True
+            after = session.run_cmd("echo still-here", aspects=LOOPBACK_ASPECTS)
+    testbase.assert_equal(raised, True)
+    testbase.assert_equal(after, (0, "still-here", ""))
     return

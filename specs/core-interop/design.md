@@ -150,7 +150,7 @@ class SshAgent(SshBase):
     - jump: Optional[SshJumpParams]
     
     Methods:
-    - run_cmd(command, aspects) -> (status, stdout, stderr)
+    - run_cmd(command, aspects, *, stdin=None) -> (status, stdout, stderr)
     - open_session(aspects) -> SshSession
     - transfer_file(local_path, remote_path, aspects)
 ```
@@ -160,6 +160,10 @@ class SshAgent(SshBase):
 - Jump host support for complex network topologies
 - Credential management integration
 - PTY parameter support for interactive commands
+- `run_cmd(..., stdin=text)` (SshAgent, SshSession) writes the text to the command's exec channel and then shuts
+  down the write side, so `sudo -S` or `mount.cifs` can read a secret that is not on the command line.  The text is
+  never logged or shown in errors, reprs or failure reports.  It is refused with `SemanticError` on an interactive
+  session or with a PTY (the terminal would echo it and the command would never see end-of-file).
 
 ### REST Client Base System
 
@@ -225,6 +229,9 @@ class DliPowerAgent(PowerAgentBase):
 - Outlet-specific control granularity
 - Status monitoring capabilities
 - Credential-based authentication
+- `DliPowerRestClient(..., scheme="http", *, verify_certificate=None)`: the scheme default stays `http`; with
+  `scheme="https"` the certificate is verified (RestClientBase default) unless `verify_certificate=False` is passed
+  as an explicit opt-out for a self-signed controller.
 
 ### Serial Communication
 
