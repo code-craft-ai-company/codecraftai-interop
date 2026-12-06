@@ -17,6 +17,7 @@ from ccai.interop.protocols.ssh.sshhelpers import (
     ssh_execute_command_in_channel,
 )
 from ccai.interop.protocols.ssh.sshconst import INTERACTIVE_PROMPT_BYTES
+from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, FakeExecClient
 import stat
 
 
@@ -280,4 +281,68 @@ def test_redecode_output_selects_the_error_handler():
     testbase.assert_equal(sshhelpers.redecode_output(text, "surrogateescape"), text)
     testbase.assert_equal(sshhelpers.redecode_output(text, "replace"), "ok��")
     testbase.assert_equal(text.encode("utf-8", "surrogateescape"), b"ok\xff\xfe")
+    return
+
+
+# ----------------------------------------------------------------------------------------------
+# W10 (MYT-684, MYT-007): text for the standard input of an exec command.
+# ----------------------------------------------------------------------------------------------
+STDIN_SECRET = "s3cr3t pass;$(id)'\"\n"
+
+
+def test_redacted_input_never_shows_its_content():
+    redacted = sshhelpers.create_redacted_input(STDIN_SECRET)
+    testbase.assert_equal(bytes(redacted), STDIN_SECRET.encode("utf-8"))
+    testbase.assert_true("s3cr3t" not in repr(redacted), "repr shows the content: %r" % repr(redacted))
+    testbase.assert_true("s3cr3t" not in str(redacted), "str shows the content")
+    testbase.assert_true("s3cr3t" not in "{}|{!r}".format(redacted, redacted), "format shows the content")
+    testbase.assert_equal(type(redacted[0:4]), bytes)
+    return
+
+
+def test_ssh_execute_command_writes_input_then_shuts_down_write():
+    channel = FakeExecChannel(max_send=3)
+    client = FakeExecClient(channel)
+    status, stdout, _ = sshhelpers.ssh_execute_command(client, "cat", input=sshhelpers.create_redacted_input(STDIN_SECRET),
+                                                       inactivity_timeout=5, inactivity_interval=0.01, chunk_size=4)
+    testbase.assert_equal(status, 0)
+    testbase.assert_equal(channel.command, "cat")
+    testbase.assert_equal(bytes(channel.sent), STDIN_SECRET.encode("utf-8"))
+    testbase.assert_equal(stdout, STDIN_SECRET)
+    testbase.assert_equal(channel.write_shut, True)
+    kinds = [event[0] for event in channel.events]
+    testbase.assert_equal(kinds[0], "exec_command")
+    testbase.assert_equal(kinds[-1], "shutdown_write")
+    testbase.assert_equal(set(kinds[1:-1]), {"send"})
+    testbase.assert_equal(channel.close_called, True)
+    return
+
+
+def test_ssh_execute_command_empty_input_sends_only_end_of_file():
+    channel = FakeExecChannel()
+    status, stdout, _ = sshhelpers.ssh_execute_command(FakeExecClient(channel), "cat", input=sshhelpers.create_redacted_input(""),
+                                                       inactivity_timeout=5, inactivity_interval=0.01)
+    testbase.assert_equal(status, 0)
+    testbase.assert_equal(stdout, "")
+    testbase.assert_equal([event[0] for event in channel.events], ["exec_command", "shutdown_write"])
+    return
+
+
+def test_ssh_execute_command_does_not_send_to_a_closed_channel():
+    """
+        A command that finished and closed its channel before reading its input does not make the send fail.
+    """
+    channel = FakeExecChannel(closed_before_input=True)
+    status, _, _ = sshhelpers.ssh_execute_command(FakeExecClient(channel), "true", input=sshhelpers.create_redacted_input(STDIN_SECRET),
+                                                  inactivity_timeout=5, inactivity_interval=0.01)
+    testbase.assert_equal(status, 0)
+    testbase.assert_equal(len(channel.sent), 0)
+    return
+
+
+def test_ssh_execute_command_without_input_does_not_shut_down_write():
+    channel = FakeExecChannel(closed_before_input=True)
+    sshhelpers.ssh_execute_command(FakeExecClient(channel), "true", inactivity_timeout=5, inactivity_interval=0.01)
+    testbase.assert_equal(channel.write_shut, False)
+    testbase.assert_equal(len(channel.sent), 0)
     return

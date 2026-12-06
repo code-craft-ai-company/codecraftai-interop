@@ -59,6 +59,36 @@ REGEX_BRACKETED_PASTE_TOGGLE = re.compile(rb"\x1b\[\?2004[hl]")
 REGEX_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
+class RedactedInput(bytes):
+    """
+        The bytes written to the standard input of a remote command, for content that may be a secret (a sudo
+        password, a credentials file).  It behaves as :class:`bytes` for sending, but its ``repr`` and ``str``
+        show only the length, so the content does not reach a log line, an exception message or the argument
+        values that the enhanced traceback prints for each frame.
+    """
+
+    def __repr__(self) -> str:
+        rtnval = "<RedactedInput: %d bytes>" % len(self)
+        return rtnval
+
+    def __str__(self) -> str:
+        rtnval = self.__repr__()
+        return rtnval
+
+
+def create_redacted_input(stdin: str) -> RedactedInput:
+    """
+        Encodes the text to write to the standard input of a remote command as UTF-8, wrapped so that it is never
+        shown by ``repr`` or ``str``.
+
+        :param stdin: The text to write to the standard input of the command.
+
+        :returns: The encoded text as :class:`RedactedInput`.
+    """
+    rtnval = RedactedInput(stdin.encode("utf-8"))
+    return rtnval
+
+
 def lookup_entry_type(pdir: str, ename: str, finfo: paramiko.SFTPAttributes) -> str:
     """
         Determines the entry type labelto assign to a file entry based on the st_mode of the file information.
@@ -320,10 +350,11 @@ def primitive_file_push(ssh_client: paramiko.SSHClient, localpath: str, remotepa
     """
     cat_cmd = "cat > {}".format(shlex.quote(remotepath))
 
-    # Read the entire file - ssh_execute_command handles transmission efficiently
+    # Read the entire file - ssh_execute_command handles transmission efficiently.  The content may hold
+    # credentials, so it is wrapped to keep it out of reprs and failure reports.
     with open(localpath, "rb") as file:
-        content = file.read()
-        
+        content = RedactedInput(file.read())
+
     status, stdout, stderr = ssh_execute_command(ssh_client, command=cat_cmd, chunk_size=read_size, input=content, decode=False)
     if status != 0:
         errmsg = "Error pushing file={} to remote path.".format(remotepath)
@@ -450,7 +481,9 @@ def ssh_execute_command(ssh_client: paramiko.SSHClient, command: str, pty_params
         :param inactivity_timeout: The timeout for the channel for the ssh transaction.
         :param inactivity_interval: The retry interval to wait for the channel to have data ready.
         :param chunk_size: The size of the chunks that are read during receive operations
-        :param input: Optional data to send to the standard input of the command.
+        :param input: Optional data to send to the standard input of the command.  The write side of the channel
+                      is shut down after it has been sent, so the command sees end-of-file.  Pass secret content
+                      as :class:`RedactedInput` (see :func:`create_redacted_input`) so it is never shown.
         :param decode: If ``True`` the output is decoded to text, otherwise the raw bytes are returned.
         :param decode_errors: The error handler used to decode output that is not valid UTF-8.
 
@@ -501,8 +534,9 @@ def ssh_execute_command(ssh_client: paramiko.SSHClient, command: str, pty_params
                 end_time = start_time + inactivity_timeout
 
             # If there is data left to send and the send channel is ready
-            # for input, send a chunk from the input buffer 
-            elif input_length > 0 and input_pos < input_length and channel.send_ready():
+            # for input, send a chunk from the input buffer.  Once the remote end has closed the
+            # channel (the command finished without reading all of its input) nothing more is sent.
+            elif input_length > 0 and input_pos < input_length and not channel.closed and channel.send_ready():
 
                 send_size = chunk_size
                 avail_length = input_length - input_pos

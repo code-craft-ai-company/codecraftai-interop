@@ -38,17 +38,23 @@ class DliPowerRestClient(RestClientBase):
     """
 
     def __init__(self, host: str, credential: BasicCredential, port: Optional[int] = None,
-                 scheme: Optional[str] = "http", aspects: AspectsRest = DEFAULT_REST_ASPECTS) -> None:
+                 scheme: Optional[str] = "http", aspects: AspectsRest = DEFAULT_REST_ASPECTS,
+                 *, verify_certificate: Optional[bool] = None) -> None:
         """
             Initializes a :class:`DliPowerRestClient` instance.
 
             :param host: Hostname or IP address of the power controller.
             :param credential: Credentials used for authentication.
             :param port: Optional TCP port for the REST service.
-            :param scheme: HTTP scheme used to communicate with the service.
+            :param scheme: HTTP scheme used to communicate with the service.  The default stays ``http``; pass
+                           ``https`` for a controller with HTTPS enabled.
             :param aspects: Default REST aspects used when making calls.
+            :param verify_certificate: Whether the TLS certificate of the controller is verified when ``scheme`` is
+                                       ``https``.  ``None`` (default) uses :attr:`RestClientBase.VERIFY_CERTIFICATE`,
+                                       which is ``True``; pass ``False`` only as an explicit opt-out for a controller
+                                       with a self-signed certificate (no protection against an on-path attacker).
         """
-        super().__init__(host, credential, port=port, scheme=scheme, aspects=aspects)
+        super().__init__(host, credential, port=port, scheme=scheme, verify_certificate=verify_certificate, aspects=aspects)
 
         self._node_auth = AuthApiGroup(self)
         self._node_autoping = AutopingApiGroup(self)

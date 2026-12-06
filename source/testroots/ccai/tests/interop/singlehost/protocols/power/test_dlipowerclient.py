@@ -105,3 +105,59 @@ def test_module_carries_no_hard_coded_credential():
     testbase.assert_true("password=\"" not in source and "172.16.1.150" not in source,
                          "dlipowerclient.py ships a credential/address")
     return
+
+
+def test_verify_certificate_defaults_to_verified_and_scheme_stays_http():
+    """
+        MYT-664 (W10): without 'verify_certificate' the certificate is verified (RestClientBase default) and the
+        scheme default is unchanged ('http').
+    """
+    client = DliPowerRestClient("127.0.0.1", _basic_cred(), port=1)
+    testbase.assert_equal(client._verify_certificate, True)
+    testbase.assert_true(client._host_url.startswith("http://127.0.0.1:1"), "host url: %r" % client._host_url)
+    client.authenticate()
+    testbase.assert_equal(client._session.verify, True)
+    return
+
+
+def test_verify_certificate_is_keyword_only_and_passed_to_the_base():
+    """
+        MYT-664 (W10): 'verify_certificate' is a keyword-only pass-through to RestClientBase; the existing
+        positional parameters keep their order.
+    """
+    params = inspect.signature(DliPowerRestClient.__init__).parameters
+    testbase.assert_equal(list(params)[:6], ["self", "host", "credential", "port", "scheme", "aspects"])
+    testbase.assert_equal(params["verify_certificate"].kind, inspect.Parameter.KEYWORD_ONLY)
+
+    client = DliPowerRestClient("dli.example.invalid", _basic_cred(), port=443, scheme="https", verify_certificate=True)
+    testbase.assert_equal(client._verify_certificate, True)
+    testbase.assert_true(client._host_url.startswith("https://dli.example.invalid:443"), "host url: %r" % client._host_url)
+    return
+
+
+def test_verify_certificate_opt_out_reaches_every_request():
+    """
+        MYT-664 (W10): an explicit verify_certificate=False opt-out is applied to the session and to each request
+        that goes on the wire.
+    """
+    with LoopbackRestEndpoint() as rest:
+        client = DliPowerRestClient("127.0.0.1", _basic_cred(), port=rest.port, scheme="http", verify_certificate=False)
+        testbase.assert_equal(client._verify_certificate, False)
+
+        client.authenticate()
+        testbase.assert_equal(client._session.verify, False)
+
+        sent_verify = []
+        original_send = client._session.send
+
+        def recording_send(request, **kwargs):
+            sent_verify.append(kwargs.get("verify"))
+            return original_send(request, **kwargs)
+
+        client._session.send = recording_send
+        client.relay.set_outlet_state(index=0, state=True)
+        bodies = list(rest.bodies)
+
+    testbase.assert_equal(len(bodies), 1)
+    testbase.assert_equal(sent_verify, [False])
+    return

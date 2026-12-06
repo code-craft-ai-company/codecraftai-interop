@@ -15,12 +15,13 @@ __credits__ = []
 from typing import Dict, Optional, Sequence, Union, Tuple
 
 from types import TracebackType
+import os
 import socket
 import time
 
 import paramiko
 
-from ccai.errors.exceptions import UnExpectedSessionClosureError
+from ccai.errors.exceptions import SemanticError, UnExpectedSessionClosureError
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
@@ -35,6 +36,7 @@ from ccai.interop.protocols.ssh.sshconst import (
     INTERACTIVE_PROMPT_BYTES
 )
 from ccai.interop.protocols.ssh.sshhelpers import (
+    create_redacted_input,
     ssh_execute_command,
     ssh_execute_command_in_channel
 )
@@ -376,7 +378,8 @@ class SshSession(SshBase):
         errmsg = "Session closed due to reboot."
         raise UnExpectedSessionClosureError(errmsg)
 
-    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None) -> Tuple[int, str, str]:
+    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
+                *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Runs a command on the designated host using the current session SSH session and client.
 
@@ -385,11 +388,24 @@ class SshSession(SshBase):
             :param user: The registered name of the user role to use to lookup the credentials for running the command.
             :param pty_params: The pty parameters to use to request a PTY when running the command.
             :param aspects: The run aspects to use when running the command.
+            :param stdin: Optional text written to the standard input of the command (UTF-8, exactly as given, so
+                          add the trailing newline a program such as ``sudo -S`` expects); the write side of the
+                          command's channel is then shut down so the command sees end-of-file.  Use it to pass a
+                          secret off the command line.  It is never logged or shown in an error.  It needs a
+                          non-interactive session (each command on its own exec channel) and no PTY.
 
             :returns: The status, stderr and stdout from the command that was run.
-        """
 
-        status, stdout, stderr = self._run_cmd(self._ssh_runner, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects)
+            :raises SemanticError: When ``stdin`` is not a ``str``, or is given to an interactive session or for a
+                                   command that runs with a PTY.
+        """
+        # The stdin argument is only passed when it is given, so overrides of '_run_cmd' written before it
+        # existed keep working for every call that does not use it.
+        run_kwargs = {}
+        if stdin is not None:
+            run_kwargs["stdin"] = stdin
+
+        status, stdout, stderr = self._run_cmd(self._ssh_runner, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects, **run_kwargs)
 
         return status, stdout, stderr
 
@@ -461,7 +477,33 @@ class SshSession(SshBase):
             ssh_client = super()._create_client(session_user=session_user)
         return ssh_client
 
-    def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[int, str, str]:
+    def _check_stdin_usable(self, stdin: Optional[str], pty_params: Optional[dict]):
+        """
+            Checks that text for the standard input of a command can be delivered.  An interactive session runs its
+            commands in one shell on a PTY, which has no per-command standard input to write to and close, so ``stdin``
+            is refused there; otherwise the checks of :meth:`SshBase._check_stdin_usable` apply.
+
+            :param stdin: The text for the standard input of the command, or ``None``.
+            :param pty_params: The PTY parameters the command would run with, after the defaults were applied.
+
+            :raises SemanticError: When ``stdin`` is given to an interactive session, is not a ``str`` or the command
+                                   would run with a PTY.
+        """
+        if stdin is not None and self._interactive:
+            errmsg_lines = [
+                "The 'stdin' parameter of run_cmd cannot be used with an interactive SshSession.",
+                "Its commands share one shell on a PTY, so the input would be echoed and could not be closed for the command.",
+                "Open the session with interactive=False to pass a command 'stdin'."
+            ]
+            errmsg = os.linesep.join(errmsg_lines)
+            raise SemanticError(errmsg) from None
+
+        super()._check_stdin_usable(stdin, pty_params)
+
+        return
+
+    def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024,
+                             *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
@@ -472,9 +514,22 @@ class SshSession(SshBase):
             :param inactivity_timeout: A timeout for inactivity between the local machine and remote machine.
             :param inactivity_interval: The interval to wait between attempts to interact or read from the remote machine.
             :param chunk_size: The size of the buffer to use when reading results from the remote machine.
+            :param stdin: Optional text written to the standard input of the command, followed by end-of-file
+                          (non-interactive sessions only).
+
+            :raises SemanticError: When ``stdin`` is given to an interactive session.
         """
         if self._interactive:
+            # Never drop a stdin silently; '_run_cmd' refuses it before this point.
+            self._check_stdin_usable(stdin, pty_params)
             status, stdout, stderr = ssh_execute_command_in_channel(ssh_runner, command, read_timeout=self._read_timeout, inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
         else:
-            status, stdout, stderr = ssh_execute_command(ssh_runner, command, pty_params=pty_params, inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
+            exec_kwargs = {
+                "pty_params": pty_params,
+                "inactivity_timeout": inactivity_timeout,
+                "inactivity_interval": inactivity_interval
+            }
+            if stdin is not None:
+                exec_kwargs["input"] = create_redacted_input(stdin)
+            status, stdout, stderr = ssh_execute_command(ssh_runner, command, **exec_kwargs)
         return status, stdout, stderr
