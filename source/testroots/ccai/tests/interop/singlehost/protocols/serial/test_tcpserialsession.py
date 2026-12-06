@@ -8,6 +8,7 @@ class DummyTelnet:
         self.prompt = prompt
         self.timeouts = []
         self.writes = []
+        self.prompt_reads = 0
         self.closed = False
 
     def write(self, data: bytes):
@@ -15,13 +16,17 @@ class DummyTelnet:
 
     def read_until(self, prompt: bytes, timeout: float | None = None):
         self.timeouts.append(timeout)
-        if len(self.timeouts) == 1:
-            return b""
-        if len(self.timeouts) == 2:
+        if prompt.startswith(b"CCAI_SYNC_"):
+            # The resync marker that ends the stderr setup (MYT-552): the shell printed it.
+            return b"export TNSTDERR=$(mktemp); echo ...\n" + prompt
+        self.prompt_reads += 1
+        if self.prompt_reads == 1:
+            return b"\n" + self.prompt
+        if self.prompt_reads == 2:
             return b"cmd\nout\n" + self.prompt
-        if len(self.timeouts) == 3:
+        if self.prompt_reads == 3:
             return b"echo $?\n0\n" + self.prompt
-        if len(self.timeouts) == 4:
+        if self.prompt_reads == 4:
             return b"cat $TNSTDERR\n" + self.prompt
         return self.prompt
 
@@ -44,7 +49,7 @@ def test_session_run_cmd_uses_timeout() -> None:
     status, stdout, stderr = session.run_cmd("cmd", aspects=aspects)
 
     testbase.assert_equal(called, [1])
-    testbase.assert_equal(dummy.timeouts, [5, 600, 5, 5])
+    testbase.assert_equal(dummy.timeouts, [5, 5, 600, 5, 5])
     testbase.assert_equal(status, 0)
     testbase.assert_equal(stdout, "out")
     testbase.assert_equal(stderr, "")

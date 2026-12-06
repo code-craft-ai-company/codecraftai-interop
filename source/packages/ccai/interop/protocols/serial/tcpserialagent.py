@@ -14,6 +14,8 @@ __credits__ = []
 
 
 from typing import Optional, Tuple
+
+import secrets
 from types import TracebackType
 
 try:
@@ -54,6 +56,11 @@ class TcpSerialBase(SerialAgentBase):
     # shared path; the file is removed when its content has been read.
     STDERR_SETUP_COMMAND = b"export TNSTDERR=$(mktemp)\n"
     STDERR_READ_COMMAND = b"cat $TNSTDERR; rm -f $TNSTDERR\n"
+
+    # The stderr setup ends with 'echo <prefix>""<token>': the shell prints '<prefix><token>', which the
+    # echo of the typed line (where '""' splits it) never contains, so reading up to it consumes every
+    # earlier output, stale or extra prompts included, and brings the reads back in step (MYT-552).
+    SYNC_MARKER_PREFIX = b"CCAI_SYNC_"
 
     def __init__(
         self, host: str, port: int, called_id: Optional[str]=None, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS
@@ -146,8 +153,15 @@ class TcpSerialBase(SerialAgentBase):
         """
         command_line = safe_as_bytes("%s 2> $TNSTDERR\n" % command)
 
-        tnconn.write(self.STDERR_SETUP_COMMAND)
-        tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.inactivity_timeout)
+        # Bring the connection in step before the command runs: output left from earlier (an extra
+        # prompt, a late echo) would otherwise be read as this command's output and shift every later
+        # read by one.  The token is new for every command, so a marker from an earlier one cannot match.
+        sync_token = secrets.token_hex(8).encode("ascii")
+        sync_marker = self.SYNC_MARKER_PREFIX + sync_token
+        setup_line = self.STDERR_SETUP_COMMAND.rstrip(b"\n") + b'; echo ' + self.SYNC_MARKER_PREFIX + b'""' + sync_token + b"\n"
+        tnconn.write(setup_line)
+        self._read_until_prompt(tnconn, sync_marker, aspects.inactivity_timeout, "the end of the stderr setup")
+        self._read_until_prompt(tnconn, self.SERIAL_PROMPT, aspects.inactivity_timeout, "the prompt after the stderr setup")
 
         tnconn.write(command_line)
         stdout_raw = tnconn.read_until(self.SERIAL_PROMPT, timeout=aspects.completion_timeout)

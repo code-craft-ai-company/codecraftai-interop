@@ -19,19 +19,24 @@ class DummyTelnet:
         self.prompt = prompt
         self.timeouts = []
         self.writes = []
+        self.prompt_reads = 0
 
     def write(self, data: bytes):
         self.writes.append(data)
 
     def read_until(self, prompt: bytes, timeout: float | None = None):
         self.timeouts.append(timeout)
-        if len(self.timeouts) == 1:
-            return b""
-        if len(self.timeouts) == 2:
+        if prompt.startswith(b"CCAI_SYNC_"):
+            # The resync marker that ends the stderr setup (MYT-552): the shell printed it.
+            return b"export TNSTDERR=$(mktemp); echo ...\n" + prompt
+        self.prompt_reads += 1
+        if self.prompt_reads == 1:
+            return b"\n" + self.prompt
+        if self.prompt_reads == 2:
             return b"cmd\nout\n" + self.prompt
-        if len(self.timeouts) == 3:
+        if self.prompt_reads == 3:
             return b"echo $?\n0\n" + self.prompt
-        if len(self.timeouts) == 4:
+        if self.prompt_reads == 4:
             return b"cat $TNSTDERR\n" + self.prompt
         return self.prompt
 
@@ -56,7 +61,7 @@ def test_run_cmd_uses_timeout() -> None:
     aspects = AspectsCmd(inactivity_timeout=7)
     status, stdout, stderr = agent.run_cmd("cmd", aspects=aspects)
 
-    testbase.assert_equal(dummy.timeouts, [7, 600, 7, 7])
+    testbase.assert_equal(dummy.timeouts, [7, 7, 600, 7, 7])
     testbase.assert_equal(status, 0)
     testbase.assert_equal(stdout, "out")
     testbase.assert_equal(stderr, "")
@@ -151,6 +156,9 @@ class SilentTelnet:
 
     def read_until(self, prompt: bytes, timeout: float | None = None):
         last = self.writes[-1] if self.writes else b""
+        if prompt.startswith(b"CCAI_SYNC_"):
+            # The resync marker that ends the stderr setup (MYT-552): the shell printed it.
+            return b"\r\n" + prompt
         if last.startswith(b"sleep"):
             return b"sleep 100 2> $TNSTDERR\r\n"
         return b"\r\n" + self.prompt
@@ -174,4 +182,84 @@ def test_command_timeout_interrupts_the_command() -> None:
         raised = True
     testbase.assert_true(raised, "no TcpSerialTimeoutError")
     testbase.assert_true(b"\x03" in dummy.writes, "Ctrl-C was not sent: %r" % dummy.writes)
+    return
+
+
+class StreamTelnet:
+    """
+        A console modelled as a byte stream: every written line is echoed, its output and a fresh prompt
+        follow, and ``read_until`` consumes the stream up to the first match, as telnetlib does.  It can
+        start with stale output, such as an extra prompt left from earlier.
+    """
+
+    def __init__(self, prompt: bytes, stale: bytes = b""):
+        self.prompt = prompt
+        self.buffer = bytearray(stale)
+        self.writes = []
+
+    def write(self, data: bytes):
+        self.writes.append(data)
+        line = data.rstrip(b"\n")
+        output = b""
+        if line.startswith(b"export TNSTDERR="):
+            marker = line.split(b"echo ", 1)[1].replace(b'""', b"") if b"echo " in line else b""
+            output = marker + b"\r\n" if marker else b""
+        elif line == b"sh -c 'echo out; echo err >&2' 2> $TNSTDERR":
+            output = b"out\r\n"
+        elif line == b"echo $?":
+            output = b"0\r\n"
+        elif line.startswith(b"cat $TNSTDERR"):
+            output = b"err\r\n"
+        self.buffer += line + b"\r\n" + output + self.prompt
+
+    def read_until(self, match: bytes, timeout: float | None = None):
+        idx = self.buffer.find(match)
+        if idx < 0:
+            rtnval = bytes(self.buffer)
+            self.buffer.clear()
+        else:
+            end = idx + len(match)
+            rtnval = bytes(self.buffer[:end])
+            del self.buffer[:end]
+        return rtnval
+
+    def close(self):
+        return
+
+
+def test_run_cmd_resynchronises_after_a_stale_prompt() -> None:
+    """
+        MYT-552: an extra prompt left on the console (seen on a macOS pty) must not shift the reads, which
+        made the exit status read return the command's output ("Unable to parse exit status ... b'out'").
+    """
+    agent = TcpSerialAgent("dummy", port=1)
+    console = StreamTelnet(agent.SERIAL_PROMPT, stale=agent.SERIAL_PROMPT)
+    agent._create_connection = lambda: console
+    agent._restore_prompt = lambda _c: None
+
+    result = agent.run_cmd("sh -c 'echo out; echo err >&2'", aspects=AspectsCmd(inactivity_timeout=1))
+
+    testbase.assert_equal(result, (0, "out", "err"))
+    setup_line = console.writes[0]
+    testbase.assert_true(setup_line.startswith(b"export TNSTDERR=$(mktemp); echo CCAI_SYNC_\"\""), "setup: %r" % setup_line)
+    return
+
+
+def test_resync_marker_is_new_for_every_command() -> None:
+    """
+        MYT-552: a marker printed for an earlier command cannot end the sync of a later one.
+    """
+    agent = TcpSerialAgent("dummy", port=1)
+    consoles = []
+
+    def create():
+        console = StreamTelnet(agent.SERIAL_PROMPT)
+        consoles.append(console)
+        return console
+
+    agent._create_connection = create
+    agent._restore_prompt = lambda _c: None
+    agent.run_cmd("sh -c 'echo out; echo err >&2'", aspects=AspectsCmd(inactivity_timeout=1))
+    agent.run_cmd("sh -c 'echo out; echo err >&2'", aspects=AspectsCmd(inactivity_timeout=1))
+    testbase.assert_true(consoles[0].writes[0] != consoles[1].writes[0], "the same marker was used twice")
     return
