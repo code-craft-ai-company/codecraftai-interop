@@ -805,3 +805,149 @@ def test_reboot_drops_the_session_and_the_agent_waits_for_the_host():
 
     run_embedded(scenario, process=False)
     return
+
+
+# ----------------------------------------------------------------------
+# Streaming output: run_cmd(on_output=, on_error=) (interop 2.1.0)
+# ----------------------------------------------------------------------
+def _python_command(program):
+    rtnval = "{} -c {}".format(shlex.quote(sys.executable), shlex.quote(program))
+    return rtnval
+
+
+def test_run_cmd_streams_output_while_the_command_runs():
+    """
+        The first chunk reaches on_output while the command is still running: the command only finishes once the
+        callback has created the marker file it waits for.
+    """
+    _require_process_handler()
+
+    def scenario(srv, home, ssh_backend):
+        marker = os.path.join(home, "streamed-marker")
+        program = (
+            "import os, sys, time\n"
+            "print('first', flush=True)\n"
+            "end = time.monotonic() + 20\n"
+            "while not os.path.exists({marker!r}) and time.monotonic() < end:\n"
+            "    time.sleep(0.02)\n"
+            "print('second' if os.path.exists({marker!r}) else 'not-streamed', flush=True)\n"
+        ).format(marker=marker)
+        chunks = []
+
+        def on_output(text):
+            chunks.append(text)
+            if not os.path.exists(marker):
+                with open(marker, "w") as marker_file:
+                    marker_file.write("x")
+            return
+
+        agent = new_agent(srv, home, ssh_backend)
+        status, stdout, stderr = agent.run_cmd(_python_command(program), on_output=on_output)
+        testbase.assert_equal((status, stdout, stderr), (0, "first\nsecond\n", ""))
+        testbase.assert_equal("".join(chunks), stdout)
+        testbase.assert_true(chunks[0].startswith("first"), repr(chunks))
+        return
+
+    run_embedded(scenario)
+    return
+
+
+def test_streamed_chunks_keep_characters_whole_and_separate_the_streams():
+    _require_process_handler()
+
+    def scenario(srv, home, ssh_backend):
+        program = ("import sys\n"
+                   "sys.stdout.write('\\u00e9\\u20ac' * 3000)\n"
+                   "sys.stdout.flush()\n"
+                   "sys.stderr.write('err-\\u00fc' * 500)\n")
+        out_chunks, err_chunks = [], []
+        agent = new_agent(srv, home, ssh_backend)
+        status, stdout, stderr = agent.run_cmd(_python_command(program), on_output=out_chunks.append,
+                                               on_error=err_chunks.append)
+        testbase.assert_equal(status, 0, stderr)
+        testbase.assert_equal(stdout, "é€" * 3000)
+        testbase.assert_equal(stderr, "err-ü" * 500)
+        testbase.assert_equal("".join(out_chunks), stdout)
+        testbase.assert_equal("".join(err_chunks), stderr)
+        testbase.assert_true(len(out_chunks) > 1, "the output was not delivered in chunks")
+        for chunk in out_chunks + err_chunks:
+            testbase.assert_false(any(0xD800 <= ord(ch) <= 0xDFFF for ch in chunk), "a character was split")
+        return
+
+    run_embedded(scenario)
+    return
+
+
+def test_streamed_chunks_use_the_decode_error_handler_of_the_aspects():
+    _require_process_handler()
+
+    def scenario(srv, home, ssh_backend):
+        command = _python_command("import sys; sys.stdout.buffer.write(b'a\\xffb'); sys.stdout.flush()")
+        agent = new_agent(srv, home, ssh_backend)
+        lossless = []
+        testbase.assert_equal(agent.run_cmd(command, on_output=lossless.append)[1], "a\udcffb")
+        testbase.assert_equal("".join(lossless), "a\udcffb")
+        replaced = []
+        replace_aspects = AspectsCmd(connection_timeout=20, inactivity_timeout=30, completion_timeout=60,
+                                     decode_errors="replace")
+        testbase.assert_equal(agent.run_cmd(command, aspects=replace_aspects, on_output=replaced.append)[1],
+                              "a�b")
+        testbase.assert_equal("".join(replaced), "a�b")
+        return
+
+    run_embedded(scenario)
+    return
+
+
+def test_a_failing_output_callback_stops_the_command_and_propagates():
+    _require_process_handler()
+
+    class CallbackStop(Exception):
+        pass
+
+    def scenario(srv, home, ssh_backend):
+        def on_output(text):
+            raise CallbackStop(text)
+
+        agent = new_agent(srv, home, ssh_backend)
+        with testbase.raises(CallbackStop):
+            agent.run_cmd("echo hello; sleep 30", on_output=on_output)
+        testbase.assert_equal(agent.run_cmd("echo after"), (0, "after\n", ""))
+        return
+
+    run_embedded(scenario)
+    return
+
+
+def test_output_callbacks_must_be_callable():
+    agent = SshAgent("127.0.0.1", password_credential())
+    for kwargs in ({"on_output": "not callable"}, {"on_error": 42}):
+        raised = None
+        try:
+            agent.run_cmd("true", **kwargs)
+        except SemanticError as xcpt:
+            # Asserting the misuse error; product code never catches SemanticError.
+            raised = xcpt
+        testbase.assert_true(raised is not None, "a non-callable %r was accepted" % kwargs)
+    return
+
+
+def test_sessions_stream_and_interactive_sessions_deliver_once():
+    _require_process_handler()
+
+    def scenario(srv, home, ssh_backend):
+        chunks = []
+        with new_session(srv, home, ssh_backend) as session:
+            result = session.run_cmd("echo one; echo two 1>&2", on_output=chunks.append, on_error=chunks.append)
+        testbase.assert_equal(result, (0, "one\n", "two\n"))
+        testbase.assert_equal(sorted(chunks), ["one\n", "two\n"])
+
+        delivered = []
+        with new_session(srv, home, ssh_backend, interactive=True, pty_params={"term": "dumb"}) as session:
+            result = session.run_cmd("echo interactive", on_output=delivered.append)
+        testbase.assert_equal(result, (0, "interactive", ""))
+        testbase.assert_equal(delivered, ["interactive"])
+        return
+
+    run_embedded(scenario)
+    return

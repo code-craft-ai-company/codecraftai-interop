@@ -164,6 +164,13 @@ class SshAgent(SshBase):
   down the write side, so `sudo -S` or `mount.cifs` can read a secret that is not on the command line.  The text is
   never logged or shown in errors, reprs or failure reports.  It is refused with `SemanticError` on an interactive
   session or with a PTY (the terminal would echo it and the command would never see end-of-file).
+- `run_cmd(..., on_output=callable, on_error=callable)` (SshAgent, SshSession; interop 2.1.0) passes the command's
+  standard output and error output to the callables as text while the command runs, chunk by chunk. Chunks are
+  decoded incrementally with `aspects.decode_errors`, so a character split between two reads arrives whole. The
+  callables run on the calling thread; an exception they raise closes the channel and propagates. With a repeating
+  action pattern they receive every attempt's output. An interactive session only separates a command's output when
+  the prompt returns, so there they are called once, after the command. The returned output is complete either way.
+  A non-callable value is a `SemanticError`.
 
 **SSH backends (W12):** interop runs SSH on `"native"`, which is codecraftai-protocol-ssh. It is the only backend
 since interop 2.0 (W12 P4). History: 1.9.0 added it next to paramiko, 1.10.0 made it the default, 2.0 removed the

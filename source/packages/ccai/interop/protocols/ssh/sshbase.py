@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Dict, Optional, Sequence, Union, Tuple
+from typing import Callable, Dict, Optional, Sequence, Union, Tuple
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 import os
@@ -66,6 +66,35 @@ from ccai.interop.protocols.ssh.sshhelpers import (
 
 logger = getEnhancedLogger()
 
+
+
+def _redecoding_callback(callback: Callable[[str], None], decode_errors: str) -> Callable[[str], None]:
+    """
+        Wraps an output callback so each chunk (decoded by the SSH helpers with 'surrogateescape') is passed on
+        decoded with ``decode_errors``, as the returned output is.
+    """
+    def _forward(text: str):
+        callback(redecode_output(text, decode_errors))
+        return
+    return _forward
+
+
+def output_callback_kwargs(on_output: Optional[Callable[[str], None]],
+                           on_error: Optional[Callable[[str], None]]) -> Dict[str, Callable[[str], None]]:
+    """
+        The ``on_output`` / ``on_error`` keywords for :meth:`SshBase._run_cmd`, only those that are given (so
+        overrides written before they existed keep working for every call that does not use them).
+
+        :raises SemanticError: When one of them is given but is not callable.
+    """
+    rtnval = {}
+    for name, callback in (("on_output", on_output), ("on_error", on_error)):
+        if callback is not None:
+            if not callable(callback):
+                errmsg = "The '{}' parameter of run_cmd must be callable, not '{}'.".format(name, type(callback).__name__)
+                raise SemanticError(errmsg) from None
+            rtnval[name] = callback
+    return rtnval
 
 class SshBase(ISystemContext):
     """
@@ -821,7 +850,8 @@ class SshBase(ISystemContext):
         return stdout, stderr
 
     def _run_cmd(self, ssh_runner: Union[ISshClient, ISshChannel], command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
-                 *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
+                 *, stdin: Optional[str] = None, on_output: Optional[Callable[[str], None]] = None,
+                 on_error: Optional[Callable[[str], None]] = None) -> Tuple[int, str, str]:
         """
             Private method that handles the running commands in a generic way so the logic and run pattern code can be shared between agent and session objects.
 
@@ -833,6 +863,9 @@ class SshBase(ISystemContext):
             :param aspects: The run aspects to use when running the command.
             :param stdin: Optional text written to the standard input of the command, then end-of-file.  It is written
                           again on every attempt of a repeating action pattern and is never logged.
+            :param on_output: Optional callable that receives the standard output as text while it arrives, decoded
+                              with ``aspects.decode_errors`` (see :meth:`SshAgent.run_cmd`).
+            :param on_error: The same for the standard error output.
 
             :returns: The status, stderr and stdout from the command that was run.
 
@@ -872,6 +905,13 @@ class SshBase(ISystemContext):
         }
         if stdin is not None:
             exec_kwargs["stdin"] = stdin
+        # The output callbacks get the chunks with the same decode error handler the returned output gets.  Like
+        # stdin they are only passed when given.
+        decode_errors = getattr(aspects, "decode_errors", DEFAULT_DECODE_ERRORS)
+        if on_output is not None:
+            exec_kwargs["on_output"] = _redecoding_callback(on_output, decode_errors)
+        if on_error is not None:
+            exec_kwargs["on_error"] = _redecoding_callback(on_error, decode_errors)
 
         status, stdout, stderr = None, None, None
 
@@ -1064,7 +1104,8 @@ class SshBase(ISystemContext):
         return pkey
 
     def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024,
-                             *, stdin: Optional[str] = None) -> Tuple[int, str, str]: # pylint: disable=no-self-use
+                             *, stdin: Optional[str] = None, on_output: Optional[Callable[[str], None]] = None,
+                             on_error: Optional[Callable[[str], None]] = None) -> Tuple[int, str, str]: # pylint: disable=no-self-use
         """
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
@@ -1076,6 +1117,8 @@ class SshBase(ISystemContext):
             :param inactivity_interval: The interval to wait between attempts to interact or read from the remote machine.
             :param chunk_size: The size of the buffer to use when reading results from the remote machine.
             :param stdin: Optional text written to the standard input of the command, followed by end-of-file.
+            :param on_output: Optional callable that receives the standard output while it arrives.
+            :param on_error: Optional callable that receives the standard error output while it arrives.
         """
         exec_kwargs = {
             "pty_params": pty_params,
@@ -1085,6 +1128,8 @@ class SshBase(ISystemContext):
         }
         if stdin is not None:
             exec_kwargs["input"] = create_redacted_input(stdin)
+        # Like stdin, the output callbacks are only passed when given.
+        exec_kwargs.update(output_callback_kwargs(on_output, on_error))
 
         status, stdout, stderr = ssh_execute_command(ssh_runner, command, **exec_kwargs)
         return status, stdout, stderr

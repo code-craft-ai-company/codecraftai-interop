@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Dict, Optional, Sequence, Union, Tuple
+from typing import Callable, Dict, Optional, Sequence, Union, Tuple
 
 from types import TracebackType
 import os
@@ -41,7 +41,7 @@ from ccai.interop.protocols.ssh.sshhelpers import (
     ssh_execute_command_in_channel
 )
 from ccai.interop.protocols.ssh.sshbackend import ssh_backend_for
-from ccai.interop.protocols.ssh.sshbase import SshBase
+from ccai.interop.protocols.ssh.sshbase import SshBase, output_callback_kwargs
 
 logger = getEnhancedLogger()
 
@@ -387,7 +387,8 @@ class SshSession(SshBase):
         raise UnExpectedSessionClosureError(errmsg)
 
     def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
-                *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
+                *, stdin: Optional[str] = None, on_output: Optional[Callable[[str], None]] = None,
+                on_error: Optional[Callable[[str], None]] = None) -> Tuple[int, str, str]:
         """
             Runs a command on the designated host using the current session SSH session and client.
 
@@ -401,17 +402,27 @@ class SshSession(SshBase):
                           command's channel is then shut down so the command sees end-of-file.  Use it to pass a
                           secret off the command line.  It is never logged or shown in an error.  It needs a
                           non-interactive session (each command on its own exec channel) and no PTY.
+            :param on_output: Optional callable that receives the standard output as text while the command runs, chunk
+                              by chunk (decoded with ``aspects.decode_errors``; a character split between two reads is
+                              delivered whole).  It is called on the calling thread; an exception it raises stops the
+                              command and propagates.  The returned output is complete either way.  With a repeating
+                              action pattern it receives the output of every attempt.
+            :param on_error: The same for the standard error output.
+                              An interactive session (one shell for all commands) cannot tell a command's
+                              output apart until the prompt returns, so there the callables are called once,
+                              after the command, with its whole output.
 
             :returns: The status, stderr and stdout from the command that was run.
 
             :raises SemanticError: When ``stdin`` is not a ``str``, or is given to an interactive session or for a
-                                   command that runs with a PTY.
+                                   command that runs with a PTY, or when ``on_output`` / ``on_error`` is not callable.
         """
         # The stdin argument is only passed when it is given, so overrides of '_run_cmd' written before it
         # existed keep working for every call that does not use it.
         run_kwargs = {}
         if stdin is not None:
             run_kwargs["stdin"] = stdin
+        run_kwargs.update(output_callback_kwargs(on_output, on_error))
 
         status, stdout, stderr = self._run_cmd(self._ssh_runner, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects, **run_kwargs)
 
@@ -511,7 +522,8 @@ class SshSession(SshBase):
         return
 
     def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024,
-                             *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
+                             *, stdin: Optional[str] = None, on_output: Optional[Callable[[str], None]] = None,
+                             on_error: Optional[Callable[[str], None]] = None) -> Tuple[int, str, str]:
         """
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
@@ -531,6 +543,11 @@ class SshSession(SshBase):
             # Never drop a stdin silently; '_run_cmd' refuses it before this point.
             self._check_stdin_usable(stdin, pty_params)
             status, stdout, stderr = ssh_execute_command_in_channel(ssh_runner, command, read_timeout=self._read_timeout, inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
+            # The shell's output is only split into commands once the prompt returns: the callables get it once.
+            if on_output is not None and len(stdout) > 0:
+                on_output(stdout)
+            if on_error is not None and len(stderr) > 0:
+                on_error(stderr)
         else:
             exec_kwargs = {
                 "pty_params": pty_params,
@@ -539,5 +556,6 @@ class SshSession(SshBase):
             }
             if stdin is not None:
                 exec_kwargs["input"] = create_redacted_input(stdin)
+            exec_kwargs.update(output_callback_kwargs(on_output, on_error))
             status, stdout, stderr = ssh_execute_command(ssh_runner, command, **exec_kwargs)
         return status, stdout, stderr

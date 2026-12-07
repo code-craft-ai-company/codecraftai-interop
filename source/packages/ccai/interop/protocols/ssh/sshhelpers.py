@@ -14,6 +14,7 @@ __credits__ = []
 from typing import Callable, Optional, Tuple
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
+import codecs
 import os
 import re
 import shlex
@@ -474,7 +475,9 @@ def sftp_list_tree_recurse(sftp: ISshSftpClient, targetdir: str, userlookup: Cal
 def ssh_execute_command(ssh_client: ISshClient, command: str, pty_params=None,
                         inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL,
                         chunk_size: int=1024, input: Optional[str]=None, decode=True,
-                        decode_errors: str=DEFAULT_OUTPUT_DECODE_ERRORS) -> Tuple[int, str, str]:
+                        decode_errors: str=DEFAULT_OUTPUT_DECODE_ERRORS,
+                        on_output: Optional[Callable[[str], None]]=None,
+                        on_error: Optional[Callable[[str], None]]=None) -> Tuple[int, str, str]:
     """
         Runs a command on a remote server using the specified ssh_client.  We implement our own version of ssh_execute_command
         in order to have better control over the timeouts and to make sure all the checks are sequenced properly in order
@@ -490,12 +493,19 @@ def ssh_execute_command(ssh_client: ISshClient, command: str, pty_params=None,
                       as :class:`RedactedInput` (see :func:`create_redacted_input`) so it is never shown.
         :param decode: If ``True`` the output is decoded to text, otherwise the raw bytes are returned.
         :param decode_errors: The error handler used to decode output that is not valid UTF-8.
+        :param on_output: Optional callable that receives the standard output as text, chunk by chunk, as it
+                          arrives (decoded incrementally with ``decode_errors``, so a character split between two
+                          reads is delivered whole).  The returned output is complete either way.
+        :param on_error: The same for the standard error output.
 
         :returns: A tuple with the command result code, the standard output and the standard error output.
     """
     status = None
     stdout_buffer = bytearray()
     stderr_buffer = bytearray()
+
+    stdout_stream = _OutputStream(on_output, decode_errors)
+    stderr_stream = _OutputStream(on_error, decode_errors)
 
     start_time = time.time()
     end_time = start_time + inactivity_timeout
@@ -529,9 +539,11 @@ def ssh_execute_command(ssh_client: ISshClient, command: str, pty_params=None,
                 if stdout_ready:
                     rcv_data = channel.recv(chunk_size)
                     stdout_buffer.extend(rcv_data)
+                    stdout_stream.feed(rcv_data)
                 if stderr_ready:
                     rcv_data = channel.recv_stderr(chunk_size)
                     stderr_buffer.extend(rcv_data)
+                    stderr_stream.feed(rcv_data)
 
                 # We only want to timeout if there is inactivity
                 start_time = time.time()
@@ -564,6 +576,8 @@ def ssh_execute_command(ssh_client: ISshClient, command: str, pty_params=None,
             # so the exit status alone does not mean the output is complete.
             elif exit_status_ready and output_ended:
                 status = channel.recv_exit_status()
+                stdout_stream.finish()
+                stderr_stream.finish()
                 break
             # We didn't have any data to read and our exit status was not ready, go to sleep for interval
             else:
@@ -614,6 +628,40 @@ def redecode_output(text: str, decode_errors: str) -> str:
     if text is not None and decode_errors != DEFAULT_OUTPUT_DECODE_ERRORS:
         rtnval = text.encode("utf-8", DEFAULT_OUTPUT_DECODE_ERRORS).decode("utf-8", decode_errors)
     return rtnval
+
+class _OutputStream:
+    """
+        Hands the output of a command to a callable as text while it arrives.  An incremental UTF-8
+        decoder keeps the bytes of a character that is split between two reads until it is complete.
+    """
+
+    def __init__(self, callback: Optional[Callable[[str], None]], decode_errors: str):
+        self._callback = callback
+        self._decoder = None
+        if callback is not None:
+            self._decoder = codecs.getincrementaldecoder("utf-8")(errors=decode_errors)
+        return
+
+    def feed(self, data: bytes):
+        """
+            Decodes ``data`` and passes the complete characters to the callable.
+        """
+        if self._callback is not None and len(data) > 0:
+            text = self._decoder.decode(bytes(data))
+            if len(text) > 0:
+                self._callback(text)
+        return
+
+    def finish(self):
+        """
+            Passes on whatever is left once the output has ended (an incomplete character, decoded with
+            the error handler).
+        """
+        if self._callback is not None:
+            text = self._decoder.decode(b"", final=True)
+            if len(text) > 0:
+                self._callback(text)
+        return
 
 def _drain_channel_stderr(ssh_channel: ISshChannel, stderr_buffer: bytearray, chunk_size: int):
     """
