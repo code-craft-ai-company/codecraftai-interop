@@ -96,8 +96,13 @@ def current_username() -> str:
     """
         :returns: The OS user this process runs as: the only user an unprivileged sshd can authenticate.
     """
-    import pwd
-    rtnval = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        import pwd
+        rtnval = pwd.getpwuid(os.getuid()).pw_name
+    except ImportError:
+        # Windows has no 'pwd' module (the test bed is skipped there; the name is only informative).
+        import getpass
+        rtnval = getpass.getuser()
     return rtnval
 
 
@@ -264,7 +269,8 @@ class OpenSshServer:
     """
 
     def __init__(self):
-        self.username = current_username()
+        # Looked up in start(), after the platform check, so constructing a server never fails.
+        self.username = None
         self.sshd_path = None
         self.sshd_version = (0, 0)
         self.keygen_path = None
@@ -338,7 +344,8 @@ class OpenSshServer:
             :raises: OpenSshUnavailable with the reason when no server can be started.
         """
         if os.name != "posix":
-            raise OpenSshUnavailable("The OpenSSH test bed runs on POSIX hosts only.")
+            raise OpenSshUnavailable("The OpenSSH test bed runs on POSIX hosts only (no unprivileged sshd on Windows).")
+        self.username = current_username()
         self.sshd_path = find_sshd()
         if self.sshd_path is None:
             raise OpenSshUnavailable("sshd was not found on PATH or in {}.".format(", ".join(SSHD_CANDIDATE_PATHS)))

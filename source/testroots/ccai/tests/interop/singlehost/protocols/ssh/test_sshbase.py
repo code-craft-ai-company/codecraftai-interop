@@ -16,7 +16,7 @@ from ccai.testbase.mocking import create_class_patch, create_module_patch
 
 from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, make_fake_exec_client
 from ccai.testshared.fakes.ssh_test_keys import CLIENT_KEY_TYPES, private_key_text, write_client_key
-from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, make_private_dir
+from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, make_private_dir, private_home
 
 from ccai.protocols.ssh.sshkeys import SshECDSAKey, SshEd25519Key, SshRSAKey
 
@@ -95,10 +95,8 @@ def test_load_key_file_loads_every_key_type_and_expands_the_path(ssh_backend):
         Real key files (plain and encrypted) load on each backend into the backend's key class; '~' is expanded.
     """
     ssh = create_ssh(ssh_backend)
-    keydir = make_private_dir("ccai-keys-")
-    saved_home = os.environ.get("HOME", None)
-    try:
-        os.environ["HOME"] = keydir
+    # private_home sets HOME and USERPROFILE: os.path.expanduser reads USERPROFILE on Windows, HOME elsewhere.
+    with private_home() as keydir:
         for label in CLIENT_KEY_TYPES:
             write_client_key(keydir, label)
             write_client_key(keydir, label, passphrase=KEY_PASSPHRASE)
@@ -108,12 +106,6 @@ def test_load_key_file_loads_every_key_type_and_expands_the_path(ssh_backend):
                                  "{} key loaded as {}".format(label, type(plain).__name__))
             testbase.assert_true(isinstance(encrypted, expected_key_class(ssh_backend, label)),
                                  "encrypted {} key loaded as {}".format(label, type(encrypted).__name__))
-    finally:
-        if saved_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = saved_home
-        shutil.rmtree(keydir, ignore_errors=True)
     return
 
 
