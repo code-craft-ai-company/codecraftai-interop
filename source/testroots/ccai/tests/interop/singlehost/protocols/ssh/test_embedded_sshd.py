@@ -741,7 +741,11 @@ def test_connection_retries_come_from_the_aspects():
     def case(ssh_backend):
         port = closed_port()
         with private_home() as home:
-            retrying = AspectsCmd(connection_timeout=1.5, connection_interval=0.1,
+            # Windows answers a connect to a closed loopback port only after ~2 s (it retries the SYN after the RST),
+            # Linux and macOS at once.  The native backend bounds each TCP connect by connection_timeout, so the
+            # window must be longer than that delay for the attempts to end in ConnectionRefusedError (retried)
+            # rather than in a TimeoutError (not retried, as with paramiko).
+            retrying = AspectsCmd(connection_timeout=5, connection_interval=0.1,
                                   allowed_connection_exceptions=sshaspects.UNDER_CONSTRUCTION_SSH_ALLOWED_EXCEPTIONS)
             agent = SshAgent("127.0.0.1", password_credential(), port=port, verify_host_keys=False, aspects=retrying,
                              backend=ssh_backend)
@@ -753,7 +757,7 @@ def test_connection_retries_come_from_the_aspects():
                 raised = xcpt
             elapsed = time.monotonic() - start
             testbase.assert_true(raised is not None, "no ConnectionError after the retries")
-            testbase.assert_true(1.4 <= elapsed < 10, "the retries took %.1f s" % elapsed)
+            testbase.assert_true(4.9 <= elapsed < 30, "the retries took %.1f s" % elapsed)
             testbase.assert_true(type(raised.__cause__) in sshaspects.UNDER_CONSTRUCTION_SSH_ALLOWED_EXCEPTIONS,
                                  repr(raised.__cause__))
 

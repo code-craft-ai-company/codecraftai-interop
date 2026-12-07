@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 
+from ccai.errors.exceptions import ConfigurationError, SemanticError
 from ccai.interop.protocols.ssh.sshbackend import SSH_BACKEND_NATIVE, SSH_BACKEND_PARAMIKO
 
 # Every backend-dependent SSH test runs on each of these.
@@ -47,7 +48,9 @@ def run_on_each_backend(case: Callable[[str], None], backends: Sequence[str] = S
     for backend in backends:
         try:
             case(backend)
-        except Exception as xcpt:  # noqa: BLE001 - every failure is reported below
+        except (Exception, ConfigurationError, SemanticError) as xcpt:  # noqa: BLE001 - every failure is reported
+            # ConfigurationError and SemanticError are BaseExceptions that would end the whole test run; inside a
+            # test case they are failures of that case, reported like any other (product code never catches them).
             failures.append("ssh_backend={!r}: {}: {}".format(backend, type(xcpt).__name__, xcpt))
 
     if len(failures) > 0:
