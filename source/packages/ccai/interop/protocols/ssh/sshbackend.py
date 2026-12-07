@@ -6,13 +6,14 @@
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 
-    interop runs its SSH connections on one of two libraries (W12 P2):
+    interop runs its SSH connections on one of two libraries (W12 P2; the default is ``"native"`` since 1.10.0,
+    W12 P4):
 
-    * ``"paramiko"`` (the default): paramiko, as interop always did.  The objects interop hands out (clients,
-      transports, channels, SFTP clients) are paramiko's own, unchanged.
-    * ``"native"``: codecraftai-protocol-ssh.  The objects interop hands out are interop's own types
+    * ``"native"`` (the default): codecraftai-protocol-ssh.  The objects interop hands out are interop's own types
       (:mod:`ccai.interop.protocols.ssh.backends.nativesshclient` and its siblings), which offer the paramiko-shaped
       methods of the interfaces in :mod:`ccai.interop.protocols.ssh.interfaces`.
+    * ``"paramiko"`` (opt-in, until interop 2.0 removes it): paramiko, as interop did up to 1.9.0.  The objects
+      interop hands out (clients, transports, channels, SFTP clients) are paramiko's own, unchanged.
 
     The backend of an :class:`SshAgent` / :class:`SshSession` is chosen when it is created, in this order:
 
@@ -20,7 +21,7 @@
     2. the ``ssh_backend`` attribute of the primary credential, when the credential has one (read with ``getattr``,
        so any credential class may carry it; ``None`` means "not set");
     3. the environment variable ``CCAI_SSH_BACKEND``;
-    4. ``"paramiko"``.
+    4. ``"native"`` (``"paramiko"`` up to interop 1.9.0).
 
     Values are compared without case and surrounding spaces.  Any other value is a :class:`ConfigurationError`
     that names the allowed values.  Sessions opened from an agent or a basis session use the backend of that agent
@@ -53,9 +54,10 @@ logger = getEnhancedLogger()
 SSH_BACKEND_PARAMIKO = "paramiko"
 SSH_BACKEND_NATIVE = "native"
 
-# The backends interop can run SSH on, and the default.  W12 P4 flips the default, then removes "paramiko".
+# The backends interop can run SSH on, and the default.  W12 P4: native is the default since 1.10.0 (paramiko
+# up to 1.9.0); interop 2.0 removes "paramiko".
 SSH_BACKENDS = (SSH_BACKEND_PARAMIKO, SSH_BACKEND_NATIVE)
-DEFAULT_SSH_BACKEND = SSH_BACKEND_PARAMIKO
+DEFAULT_SSH_BACKEND = SSH_BACKEND_NATIVE
 
 # The environment variable and the credential attribute that select a backend when no argument does.
 SSH_BACKEND_ENVIRONMENT_VARIABLE = "CCAI_SSH_BACKEND"
