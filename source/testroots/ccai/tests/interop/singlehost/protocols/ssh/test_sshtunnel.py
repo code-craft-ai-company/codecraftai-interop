@@ -9,6 +9,19 @@ import ccai.testbase as testbase
 from ccai.testbase.mocking import create_module_patch
 
 from ccai.interop.protocols.ssh import sshtunnel
+from ccai.interop.protocols.ssh.backends.nativesshclient import NativeSshClient
+from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS
+
+# The tunnel tests run with the client of each backend (W12 P2): the dummy client itself (paramiko-shaped), or
+# the dummy behind the native backend's NativeSshClient, whose transport and channels wrap the dummy's.
+# test_connection_string_round_trips_special_characters only formats a string, with no client.
+
+
+def make_client(ssh_backend, client):
+    rtnval = client
+    if ssh_backend == "native":
+        rtnval = NativeSshClient(client)
+    return rtnval
 
 
 class DummyTransport:
@@ -75,11 +88,12 @@ class DummySSHClient:
         self.closed = True
 
 
-def test_tunnel_direct_creation_fails():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_tunnel_direct_creation_fails(ssh_backend):
     """
         Test that direct SshTunnel creation raises RuntimeError.
     """
-    ssh_client = DummySSHClient()
+    ssh_client = make_client(ssh_backend, DummySSHClient())
     
     try:
         sshtunnel.SshTunnel(ssh_client, 5433, 'localhost', 5432)
@@ -89,11 +103,12 @@ def test_tunnel_direct_creation_fails():
     return
 
 
-def test_tunnel_internal_creation():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_tunnel_internal_creation(ssh_backend):
     """
         Test that internal tunnel creation works correctly.
     """
-    ssh_client = DummySSHClient()
+    ssh_client = make_client(ssh_backend, DummySSHClient())
     
     with create_module_patch(sshtunnel.socket, "socket") as mock_socket:
         mock_socket.configure(side_effect=lambda af, sock_type: DummySocket(5433))
@@ -112,11 +127,12 @@ def test_tunnel_internal_creation():
     return
 
 
-def test_tunnel_context_manager():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_tunnel_context_manager(ssh_backend):
     """
         Test that tunnel works as a context manager.
     """
-    ssh_client = DummySSHClient()
+    ssh_client = make_client(ssh_backend, DummySSHClient())
     
     with create_module_patch(sshtunnel.socket, "socket") as mock_socket:
         mock_socket.configure(side_effect=lambda af, sock_type: DummySocket(5433))
@@ -137,11 +153,12 @@ def test_tunnel_context_manager():
     return
 
 
-def test_get_connection_string():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_get_connection_string(ssh_backend):
     """
         Test generating connection strings.
     """
-    ssh_client = DummySSHClient()
+    ssh_client = make_client(ssh_backend, DummySSHClient())
     
     with create_module_patch(sshtunnel.socket, "socket") as mock_socket:
         mock_socket.configure(side_effect=lambda af, sock_type: DummySocket(5433))
@@ -167,11 +184,12 @@ def test_get_connection_string():
     return
 
 
-def test_tunnel_properties():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_tunnel_properties(ssh_backend):
     """
         Test tunnel properties.
     """
-    ssh_client = DummySSHClient()
+    ssh_client = make_client(ssh_backend, DummySSHClient())
     
     with create_module_patch(sshtunnel.socket, "socket") as mock_socket:
         mock_socket.configure(side_effect=lambda af, sock_type: DummySocket(5433))
@@ -206,13 +224,15 @@ class ActiveSSHClient:
         self.closed = True
 
 
-def test_tunnel_shutdown_is_prompt_and_stops_the_forward_thread():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_tunnel_shutdown_is_prompt_and_stops_the_forward_thread(ssh_backend):
     """
         MYT-348: shutdown() returns promptly and the forwarding thread does not stay blocked in accept().
         The tunnel listens on 127.0.0.1 only; no SSH connection is made.
     """
-    tunnel = sshtunnel.SshTunnel._create_internal(ActiveSSHClient(), 0, "localhost", 5432)
+    tunnel = sshtunnel.SshTunnel._create_internal(make_client(ssh_backend, ActiveSSHClient()), 0, "localhost", 5432)
     thread = tunnel._forward_thread
+    testbase.assert_equal(thread.name, sshtunnel.TUNNEL_FORWARD_THREAD_NAME)
     start = time.time()
     tunnel.shutdown()
     elapsed = time.time() - start

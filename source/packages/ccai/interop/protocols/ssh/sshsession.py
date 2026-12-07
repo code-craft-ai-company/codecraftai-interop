@@ -19,8 +19,6 @@ import os
 import socket
 import time
 
-import paramiko
-
 from ccai.errors.exceptions import SemanticError, UnExpectedSessionClosureError
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
@@ -28,6 +26,8 @@ from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 from ccai.credentials.sshcredential import SshCredential
 
 from ccai.interop.aspects import AspectsCmd, DEFAULT_CMD_ASPECTS
+from ccai.interop.protocols.ssh.exceptions import SshError, SshTimeout
+from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
 from ccai.interop.protocols.ssh.sshconst import (
     SshJumpParams,
     DEFAULT_SSH_TIMEOUT,
@@ -40,6 +40,7 @@ from ccai.interop.protocols.ssh.sshhelpers import (
     ssh_execute_command,
     ssh_execute_command_in_channel
 )
+from ccai.interop.protocols.ssh.sshbackend import ssh_backend_for
 from ccai.interop.protocols.ssh.sshbase import SshBase
 
 logger = getEnhancedLogger()
@@ -54,7 +55,8 @@ class SshSession(SshBase):
     def __init__(self, host: str, primary_credential: SshCredential, users: Optional[Dict[str, SshCredential]] = None, port:int=22, jump: Union[str, SshJumpParams, None] = None,
                  pty_params: Optional[dict] = None, session_user=None, interactive=False, basis_session: Optional["SshSession"]=None,
                  called_id: Optional[str]=None, look_for_keys: bool = False, primitive: Optional[bool] = None,
-                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None, aspects: AspectsCmd=DEFAULT_CMD_ASPECTS):
+                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None, aspects: AspectsCmd=DEFAULT_CMD_ASPECTS,
+                 *, backend: Optional[str] = None):
         """
             Create a new :class:`SshSession` instance.
 
@@ -74,10 +76,14 @@ class SshSession(SshBase):
                                      to auto-accept them for ephemeral lab devices (no MITM protection).
             :param known_hosts_path: Optional known_hosts file loaded in addition to the system one.
             :param aspects: Default command aspects for operations.
+            :param backend: The SSH backend, ``"paramiko"`` or ``"native"``; ``None`` resolves it from the
+                            credential's ``ssh_backend`` attribute, ``CCAI_SSH_BACKEND`` or the default
+                            ``"paramiko"`` (see :class:`SshBase`).
         """
         SshBase.__init__(self, host, primary_credential, users=users, port=port, jump=jump,
                          pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,
-                         verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path, aspects=aspects)
+                         verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path, aspects=aspects,
+                         backend=backend)
 
         self._session_user = session_user
         self._interactive = interactive
@@ -129,8 +135,8 @@ class SshSession(SshBase):
                             break
 
                         try:
-                            out = channel.in_buffer.read(1028, self._read_timeout)
-                        except paramiko.buffered_pipe.PipeTimeout:
+                            out = ssh_backend_for(channel).read_channel(channel, 1028, self._read_timeout)
+                        except SshTimeout:
                             if len(leader) == 0:
                                 # Nothing at all was received; we are likely at the command prompt
                                 # and there is nothing to read.
@@ -342,12 +348,14 @@ class SshSession(SshBase):
             session = SshSession(bs._host, session_credential, users=bs._users, port=bs._port,
                                  jump=bs._jump, pty_params=pty_params, interactive=interactive,
                                  basis_session=bs, look_for_keys=bs._look_for_keys, primitive=primitive,
-                                 verify_host_keys=bs._verify_host_keys, known_hosts_path=bs._known_hosts_path, aspects=aspects)
+                                 verify_host_keys=bs._verify_host_keys, known_hosts_path=bs._known_hosts_path, aspects=aspects,
+                                 backend=bs._backend_name)
         else:
             session = SshSession(self._host, session_credential, users=self._users, port=self._port,
                                  jump=self._jump, pty_params=pty_params, interactive=interactive,
                                  look_for_keys=self._look_for_keys, primitive=primitive,
-                                 verify_host_keys=self._verify_host_keys, known_hosts_path=self._known_hosts_path, aspects=aspects)
+                                 verify_host_keys=self._verify_host_keys, known_hosts_path=self._known_hosts_path, aspects=aspects,
+                                 backend=self._backend_name)
         return session
 
     def reboot(self, aspects: Optional[AspectsCmd] = None):
@@ -361,7 +369,7 @@ class SshSession(SshBase):
         reboot_cmd = 'reboot'
         try:
             self.run_cmd(reboot_cmd, aspects=aspects)
-        except (ConnectionError, paramiko.SSHException, socket.error, EOFError) as e:
+        except (ConnectionError, SshError, socket.error, EOFError) + self._backend.error_types as e:
             # We might see a connection dropout exception here during reboot, which is expected
             logger.debug(f"Expected connection error during reboot: {e}")
         except KeyboardInterrupt:
@@ -449,7 +457,7 @@ class SshSession(SshBase):
                     pass
             self._ssh_client = None
 
-    def _create_client(self, session_user: Optional[str] = None) -> paramiko.SSHClient:
+    def _create_client(self, session_user: Optional[str] = None) -> ISshClient:
         """
             Create an SSHClient to use for running commands and performing FTP operations.
 
@@ -508,9 +516,9 @@ class SshSession(SshBase):
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
 
-            :param ssh_runner: A :class:`paramiko.SSHClient` or :class:`paramiko.Channel` object that can be used to run a command on a remote machine.
+            :param ssh_runner: A connected client (:class:`ISshClient`) or an interactive channel (:class:`ISshChannel`) of either backend that can be used to run a command on a remote machine.
             :param command: The command that is to be run.
-            :param pty_params: A dictionary of parameters that are passed to paramiko to get a pty when running commands.
+            :param pty_params: A dictionary of parameters that are passed to the channel's get_pty() when running commands.
             :param inactivity_timeout: A timeout for inactivity between the local machine and remote machine.
             :param inactivity_interval: The interval to wait between attempts to interact or read from the remote machine.
             :param chunk_size: The size of the buffer to use when reading results from the remote machine.

@@ -165,6 +165,39 @@ class SshAgent(SshBase):
   never logged or shown in errors, reprs or failure reports.  It is refused with `SemanticError` on an interactive
   session or with a PTY (the terminal would echo it and the command would never see end-of-file).
 
+**SSH backends (W12 P2):** the SSH library is chosen per agent or session from two backends: `"paramiko"`, the
+default, and `"native"`, which is codecraftai-protocol-ssh. The order of precedence is:
+
+1. The keyword `backend=` of `SshAgent`, `SshSession` and `SshBase.connect`.
+2. The attribute `ssh_backend` of the primary credential. It is read with `getattr`, so any credential object can
+   carry it, and the codecraftai-credentials classes stay unchanged.
+3. The environment variable `CCAI_SSH_BACKEND`.
+4. Otherwise `"paramiko"`.
+
+Case and surrounding spaces do not matter. Any other value raises `ConfigurationError`, and the error names the
+allowed values. The chosen backend and its source are logged at debug level.
+
+Sessions opened from an agent or from a basis session use that agent's or session's backend. Jump hosts and the
+`users` credentials use it too.
+
+`backends/paramikobackend.py` is the only module that imports paramiko. Everything else talks to the backends
+through the interop types:
+
+- the `ISsh*` protocols in `interfaces/`;
+- `SshBackend` in `sshbackend.py`;
+- the errors `SshError`, `SshAuthenticationError`, `SshHostKeyError`, `SshChannelOpenError` and `SshTimeout`.
+
+On the paramiko backend, behaviour and the objects returned (paramiko's own) are unchanged.
+
+The native backend returns interop wrappers and translates protocol-ssh's errors into the interop errors. It differs
+from paramiko in these ways:
+
+- It offers the ssh-agent's keys only when the credential sets `allow_agent=True` (D65). Paramiko's default
+  `allow_agent=None` also offers them.
+- The TCP connection and the jump channel are bounded by `aspects.connection_timeout`.
+- DSA keys are not supported.
+- It asks for the host key type recorded in known_hosts first.
+
 ### REST Client Base System
 
 Provides foundation for REST-based protocol implementations:

@@ -20,12 +20,16 @@ import shlex
 import stat
 import time
 
-import paramiko
-
 from ccai.errors.exceptions import CommandError, ProtocolError, UnExpectedSessionClosureError
 
 from ccai.xmodules.xformatting import indent_lines, format_command_result
 
+from ccai.interop.protocols.ssh.exceptions import SshTimeout
+from ccai.interop.protocols.ssh.interfaces.isshchannel import ISshChannel
+from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
+from ccai.interop.protocols.ssh.interfaces.isshsftpattributes import ISshSftpAttributes
+from ccai.interop.protocols.ssh.interfaces.isshsftpclient import ISshSftpClient
+from ccai.interop.protocols.ssh.sshbackend import ssh_backend_for
 from ccai.interop.protocols.ssh.sshconst import (
     DEFAULT_SSH_TIMEOUT,
     DEFAULT_SSH_RETRY_INTERVAL,
@@ -89,7 +93,7 @@ def create_redacted_input(stdin: str) -> RedactedInput:
     return rtnval
 
 
-def lookup_entry_type(pdir: str, ename: str, finfo: paramiko.SFTPAttributes) -> str:
+def lookup_entry_type(pdir: str, ename: str, finfo: ISshSftpAttributes) -> str:
     """
         Determines the entry type labelto assign to a file entry based on the st_mode of the file information.
 
@@ -116,13 +120,13 @@ def lookup_entry_type(pdir: str, ename: str, finfo: paramiko.SFTPAttributes) -> 
 
     return etype
 
-def primitive_list_directory(ssh_client: paramiko.SSHClient, directory: str) -> dict:
+def primitive_list_directory(ssh_client: ISshClient, directory: str) -> dict:
     """
         Uses a primitive method to create a list of the files and folders in a directory
         by running the 'ls -al' commands on the directory.  This is required if the SSH
         server does not support sftp.
 
-        :param ssh_client: A :class:`paramiko.SSHClient` object that has already been connected
+        :param ssh_client: A connected client (:class:`ISshClient`, paramiko or native backend)
                            to the remote server.
         :param directory: The remote directory to get a list catalog for.
 
@@ -146,13 +150,13 @@ def primitive_list_directory(ssh_client: paramiko.SSHClient, directory: str) -> 
 
     return entries
 
-def primitive_list_tree(ssh_client: paramiko.SSHClient, treeroot: str, max_depth: int=1) -> dict:
+def primitive_list_tree(ssh_client: ISshClient, treeroot: str, max_depth: int=1) -> dict:
     """
         Uses a primitive method to create an information tree about the files and folders
         in a directory tree by running 'ls -al' commands on the directory tree.  This is
         required if the SSH server does not support sftp.
 
-        :param ssh_client: A :class:`paramiko.SSHClient` object that has already been connected
+        :param ssh_client: A connected client (:class:`ISshClient`, paramiko or native backend)
                            to the remote server.
         :param treeroot: The remote root directory to get a directory tree catalog for.
         :param max_depth: The maximum descent depth to go to when building the tree catalog.
@@ -180,14 +184,14 @@ def primitive_list_tree(ssh_client: paramiko.SSHClient, treeroot: str, max_depth
 
     return tree_info
 
-def primitive_list_tree_recurse(ssh_client: paramiko.SSHClient, targetdir: str, remaining: int) -> dict:
+def primitive_list_tree_recurse(ssh_client: ISshClient, targetdir: str, remaining: int) -> dict:
     """
         Method which is called recursively to list the items in a directory and to form a tree
         of information about the files under a room directory.  This method utilizes primitive
         shell commands in order to get directory information and is used when the SSH server on a
         device does not support FTP based access or file queries
 
-        :param ssh_client: A paramiko.SSHClient to use for running commands to discover the information
+        :param ssh_client: A connected client (:class:`ISshClient`) to use for running commands to discover the information
             about a directory.
         :param targetdir: The target directory of the local tree to scan.
         :param remaining: The remaining levels to descend
@@ -275,11 +279,11 @@ def primitive_parse_directory_listing(listing_dir:str, content: str) -> dict:
 
     return entries
 
-def primitive_directory_exists(ssh_client: paramiko.SSHClient, remotedir: str) -> bool:
+def primitive_directory_exists(ssh_client: ISshClient, remotedir: str) -> bool:
     """
         Checks to see if the specified directory exists.
 
-        :param ssh_client: A paramiko.SSHClient to run commands over.
+        :param ssh_client: A connected client (:class:`ISshClient`) to run commands over.
         :param remotedir: The path of the remote directory to check for existence.
 
         :returns: A boolean indicating if the directory exists.
@@ -294,11 +298,11 @@ def primitive_directory_exists(ssh_client: paramiko.SSHClient, remotedir: str) -
 
     return exists
 
-def primitive_file_exists(ssh_client: paramiko.SSHClient, remotepath: str) -> bool:
+def primitive_file_exists(ssh_client: ISshClient, remotepath: str) -> bool:
     """
         Checks to see if the specified file exists.
 
-        :param ssh_client: A paramiko.SSHClient to run commands over.
+        :param ssh_client: A connected client (:class:`ISshClient`) to run commands over.
         :param remotepath: The path of the remote file to check for existence.
 
         :returns: A boolean indicating if the file exists.
@@ -313,11 +317,11 @@ def primitive_file_exists(ssh_client: paramiko.SSHClient, remotepath: str) -> bo
 
     return exists
 
-def primitive_file_pull(ssh_client: paramiko.SSHClient, remotepath: str, localpath: str):
+def primitive_file_pull(ssh_client: ISshClient, remotepath: str, localpath: str):
     """
         Pulls the contents of a file to a local path using a primitive 'cat' command.
 
-        :param ssh_client: A paramiko.SSHClient to run commands over.
+        :param ssh_client: A connected client (:class:`ISshClient`) to run commands over.
         :param remotepath: The path to the file on the remote machine.
         :param localpath: The local path to a file to write the contents of the remote file too.
     """
@@ -339,11 +343,11 @@ def primitive_file_pull(ssh_client: paramiko.SSHClient, remotepath: str, localpa
 
     return
 
-def primitive_file_push(ssh_client: paramiko.SSHClient, localpath: str, remotepath: str, read_size: int=1024):
+def primitive_file_push(ssh_client: ISshClient, localpath: str, remotepath: str, read_size: int=1024):
     """
         Pushes the contents of a local file to a file on a remote machine at the path specified by remotepath.
 
-        :param ssh_client: A paramiko.SSHClient to run commands over.
+        :param ssh_client: A connected client (:class:`ISshClient`) to run commands over.
         :param localpath: The local path to a file to read contents from.
         :param remotepath: The path to file on the remote machine to write the contents of the local file too.
         :param read_size: The chunk size to use for reading the local file and sending data.
@@ -367,7 +371,7 @@ def sftp_list_directory(sftp, directory, userlookup, grouplookup) -> dict:
     """
         Gets a listing of the directory entries of a remote directory.
 
-        :param sftp: A paramiko.SFTPClient that is connected to a remote machine.
+        :param sftp: An SFTP client (:class:`ISshSftpClient`) that is connected to a remote machine.
         :param directory: The remote directory to get the directory listing for.
         :param userlookup: A callable function to lookup the user associated with a directory item by uid.
         :param grouplookup: A callable function to lookup the group associated with a directory item by gid.
@@ -404,11 +408,11 @@ def sftp_list_directory(sftp, directory, userlookup, grouplookup) -> dict:
 
     return entries
 
-def sftp_list_tree(sftp: paramiko.SFTPClient, treeroot: str, userlookup: Callable[[int, Optional[bool]], str], grouplookup: Callable[[int, Optional[bool]], str], max_depth: int=1) -> dict:
+def sftp_list_tree(sftp: ISshSftpClient, treeroot: str, userlookup: Callable[[int, Optional[bool]], str], grouplookup: Callable[[int, Optional[bool]], str], max_depth: int=1) -> dict:
     """
         Gets a tree of the directory entries of a remote directory.
 
-        :param sftp: A paramiko.SFTPClient that is connected to a remote machine.
+        :param sftp: An SFTP client (:class:`ISshSftpClient`) that is connected to a remote machine.
         :param treeroot: The root directory to get the directory listing for.
         :param userlookup: A callable function to lookup the user associated with a directory item by uid.
         :param grouplookup: A callable function to lookup the group associated with a directory item by gid.
@@ -436,11 +440,11 @@ def sftp_list_tree(sftp: paramiko.SFTPClient, treeroot: str, userlookup: Callabl
 
     return tree_info
 
-def sftp_list_tree_recurse(sftp: paramiko.SFTPClient, targetdir: str, userlookup: Callable[[int, Optional[bool]], str], grouplookup: Callable[[int, Optional[bool]], str], remaining: int) -> dict:
+def sftp_list_tree_recurse(sftp: ISshSftpClient, targetdir: str, userlookup: Callable[[int, Optional[bool]], str], grouplookup: Callable[[int, Optional[bool]], str], remaining: int) -> dict:
     """
         Gets a listing of the directory passed and then recursively calls itself to create sub directory listings up to the remaining depth.
 
-        :param sftp: A paramiko.SFTPClient that is connected to a remote machine.
+        :param sftp: An SFTP client (:class:`ISshSftpClient`) that is connected to a remote machine.
         :param targetdir: The target directory to get the directory tree listing for.
         :param userlookup: A callable function to lookup the user associated with a directory item by uid.
         :param grouplookup: A callable function to lookup the group associated with a directory item by gid.
@@ -467,7 +471,7 @@ def sftp_list_tree_recurse(sftp: paramiko.SFTPClient, targetdir: str, userlookup
 
     return children_info
 
-def ssh_execute_command(ssh_client: paramiko.SSHClient, command: str, pty_params=None,
+def ssh_execute_command(ssh_client: ISshClient, command: str, pty_params=None,
                         inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL,
                         chunk_size: int=1024, input: Optional[str]=None, decode=True,
                         decode_errors: str=DEFAULT_OUTPUT_DECODE_ERRORS) -> Tuple[int, str, str]:
@@ -476,7 +480,7 @@ def ssh_execute_command(ssh_client: paramiko.SSHClient, command: str, pty_params
         in order to have better control over the timeouts and to make sure all the checks are sequenced properly in order
         to prevent SSH lockups.
 
-        :param ssh_client: The :class:`paramiko.SSHClient` object to utilize when running the command.
+        :param ssh_client: The connected client (:class:`ISshClient`, paramiko or native backend) to utilize when running the command.
         :param command: The commandline to run.
         :param inactivity_timeout: The timeout for the channel for the ssh transaction.
         :param inactivity_interval: The retry interval to wait for the channel to have data ready.
@@ -611,34 +615,34 @@ def redecode_output(text: str, decode_errors: str) -> str:
         rtnval = text.encode("utf-8", DEFAULT_OUTPUT_DECODE_ERRORS).decode("utf-8", decode_errors)
     return rtnval
 
-def _drain_channel_stderr(ssh_channel: paramiko.Channel, stderr_buffer: bytearray, chunk_size: int):
+def _drain_channel_stderr(ssh_channel: ISshChannel, stderr_buffer: bytearray, chunk_size: int):
     """
         Moves whatever is buffered on the stderr pipe of an interactive channel into ``stderr_buffer``
         without waiting.  A pty channel merges stderr into stdout, so its stderr pipe stays empty and
         must never be waited on.
 
-        :param ssh_channel: The interactive :class:`paramiko.Channel`.
+        :param ssh_channel: The interactive channel (:class:`ISshChannel`).
         :param stderr_buffer: The buffer to extend with the stderr data.
         :param chunk_size: The size of the chunks to read.
     """
     while True:
         try:
-            rcv_data = ssh_channel.in_stderr_buffer.read(chunk_size, 0.0)
-        except paramiko.buffered_pipe.PipeTimeout:
+            rcv_data = ssh_backend_for(ssh_channel).read_channel_stderr_nowait(ssh_channel, chunk_size)
+        except SshTimeout:
             # Nothing buffered right now.
             break
         if len(rcv_data) == 0:
-            # The pipe is closed and empty.
+            # Nothing buffered right now, or the pipe is closed and empty.
             break
         stderr_buffer.extend(rcv_data)
 
     return
 
-def _ssh_execute_command_in_channel_imp(ssh_channel: paramiko.Channel, command: str, read_timeout: float=2, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[bytearray, bytearray]:
+def _ssh_execute_command_in_channel_imp(ssh_channel: ISshChannel, command: str, read_timeout: float=2, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[bytearray, bytearray]:
     """
         Core implementation that executes a command in a channel and returns raw output buffers.
         
-        :param ssh_channel: The :class:`paramiko.Channel` object to utilize when running the command.
+        :param ssh_channel: The interactive channel (:class:`ISshChannel`, paramiko or native backend) to utilize when running the command.
         :param command: The commandline to run.
         :param read_timeout: The longest single wait on the channel pipe.
         :param inactivity_timeout: The time in seconds without any output after which a :class:`TimeoutError` is raised.
@@ -655,12 +659,13 @@ def _ssh_execute_command_in_channel_imp(ssh_channel: paramiko.Channel, command: 
     # The command has completed when the output ends with the interactive prompt.  'read_timeout' only
     # bounds a single wait on the pipe; the command may stay silent for as long as 'inactivity_timeout'
     # allows, and every byte received restarts the inactivity window.
+    backend = ssh_backend_for(ssh_channel)
     last_activity = time.time()
     while True:
         rcv_data = None
         try:
-            rcv_data = ssh_channel.in_buffer.read(chunk_size, read_timeout)
-        except paramiko.buffered_pipe.PipeTimeout:
+            rcv_data = backend.read_channel(ssh_channel, chunk_size, read_timeout)
+        except SshTimeout:
             # Nothing arrived within read_timeout, check the inactivity window below.
             rcv_data = None
 
@@ -714,7 +719,7 @@ def _process_channel_output(command: str, stdout_buffer: bytearray, stderr_buffe
     return stdout, stderr
 
 
-def _get_exit_status_in_channel(ssh_channel: paramiko.Channel, *, read_timeout: float, inactivity_timeout: float, inactivity_interval: float, chunk_size: int) -> int:
+def _get_exit_status_in_channel(ssh_channel: ISshChannel, *, read_timeout: float, inactivity_timeout: float, inactivity_interval: float, chunk_size: int) -> int:
     """
         Executes ``echo $?`` in the provided channel and parses the resulting exit status without
         re-entering :func:`ssh_execute_command_in_channel`, avoiding recursion concerns.
@@ -739,13 +744,13 @@ def _get_exit_status_in_channel(ssh_channel: paramiko.Channel, *, read_timeout: 
     return status
 
 
-def ssh_execute_command_in_channel(ssh_channel: paramiko.Channel, command: str, read_timeout: float=2, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024, status_check=False) -> Tuple[int, str, str]:
+def ssh_execute_command_in_channel(ssh_channel: ISshChannel, command: str, read_timeout: float=2, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024, status_check=False) -> Tuple[int, str, str]:
     """
         Runs a command on a remote server using the specified ssh_channel.  We implement our own version of ssh_execute_command
         in order to have better control over the timeouts and to make sure all the checks are sequenced properly in order
         to prevent SSH lockups.
 
-        :param ssh_channel: The :class:`paramiko.Channel` object to utilize when running the command.
+        :param ssh_channel: The interactive channel (:class:`ISshChannel`, paramiko or native backend) to utilize when running the command.
         :param command: The commandline to run.
         :param read_timeout: The longest single wait on the channel pipe; a command may stay silent for up to
                              ``inactivity_timeout`` seconds.

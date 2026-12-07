@@ -16,13 +16,14 @@ from typing import Dict, Optional, Sequence, Union, Tuple
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
-import paramiko
 import socket
 import time
 
 from ccai.interop.aspects import  AspectsCmd, DEFAULT_CMD_ASPECTS
 from ccai.credentials.sshcredential import SshCredential
 
+from ccai.interop.protocols.ssh.exceptions import SshError
+from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
 from ccai.interop.protocols.ssh.sshbase import SshBase
 from ccai.interop.protocols.ssh.sshconst import (
     SshJumpParams
@@ -43,7 +44,8 @@ class SshAgent(SshBase):
     """
     def __init__(self, host: str, primary_credential: SshCredential, users: Optional[Dict[str, SshCredential]] = None, port: int = 22, jump: Union[str, SshJumpParams, None] = None,
                  pty_params: Optional[dict] = None, called_id: Optional[str]=None, look_for_keys: bool = False,
-                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
+                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS,
+                 *, backend: Optional[str] = None):
         """
             Initialize an :class:`SshAgent` instance.
 
@@ -59,10 +61,18 @@ class SshAgent(SshBase):
                                      to auto-accept them for ephemeral lab devices (no MITM protection).
             :param known_hosts_path: Optional known_hosts file loaded in addition to the system one.
             :param aspects: Default command aspects for operations.
+            :param backend: The SSH backend, ``"paramiko"`` (the default) or ``"native"`` (codecraftai-protocol-ssh).
+                            When ``None`` the primary credential's ``ssh_backend`` attribute decides (if the
+                            credential has one and it is not ``None``), else the environment variable
+                            ``CCAI_SSH_BACKEND``, else ``"paramiko"``.  Sessions and tunnels opened by the agent use
+                            the same backend.  See :mod:`ccai.interop.protocols.ssh.sshbackend`.
+
+            :raises ConfigurationError: When the backend is not one of the allowed names or its package is missing.
         """
         SshBase.__init__(self, host, primary_credential, users=users, port=port, jump=jump,
                          pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,
-                         verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path, aspects=aspects)
+                         verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path, aspects=aspects,
+                         backend=backend)
         return
 
     def open_session(self, user: str = None, primitive: bool = False, pty_params: Optional[dict] = None, interactive=False, basis_session: Optional[SshSession] = None,
@@ -94,12 +104,14 @@ class SshAgent(SshBase):
             session = SshSession(bs._host, session_credential, users=bs._users, port=bs._port,
                                  jump=bs._jump, pty_params=pty_params, interactive=interactive,
                                  basis_session=basis_session, look_for_keys=bs._look_for_keys, primitive=primitive,
-                                 verify_host_keys=bs._verify_host_keys, known_hosts_path=bs._known_hosts_path, aspects=aspects)
+                                 verify_host_keys=bs._verify_host_keys, known_hosts_path=bs._known_hosts_path, aspects=aspects,
+                                 backend=bs._backend_name)
         else:
             session = SshSession(self._host, session_credential, users=self._users, port=self._port,
                                  jump=self._jump, pty_params=pty_params, interactive=interactive,
                                  look_for_keys=self._look_for_keys, primitive=primitive,
-                                 verify_host_keys=self._verify_host_keys, known_hosts_path=self._known_hosts_path, aspects=aspects)
+                                 verify_host_keys=self._verify_host_keys, known_hosts_path=self._known_hosts_path, aspects=aspects,
+                                 backend=self._backend_name)
         return session
 
     def open_tunnel(self, local_port: int = 0, remote_host: str = 'localhost', remote_port: int = 5432) -> SshTunnel:
@@ -146,7 +158,7 @@ class SshAgent(SshBase):
         reboot_cmd = 'reboot'
         try:
             self.run_cmd(reboot_cmd, aspects=aspects)
-        except (ConnectionError, paramiko.SSHException, socket.error, EOFError) as e:
+        except (ConnectionError, SshError, socket.error, EOFError) + self._backend.error_types as e:
             # We might see a connection dropout exception here during reboot, which is expected
             logger.debug(f"Expected connection error during reboot: {e}")
         except KeyboardInterrupt:
@@ -189,7 +201,7 @@ class SshAgent(SshBase):
         # If we get here, the timeout was reached
         raise TimeoutError(f"Host {self._host} did not come back online within {reboot_timeout} seconds after reboot")
 
-    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None, ssh_client: Optional[paramiko.SSHClient]=None,
+    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None, ssh_client: Optional[ISshClient]=None,
                 *, stdin: Optional[str] = None) -> Tuple[int, str, str]: # pylint: disable=arguments-differ
         """
             Runs a command on the designated host using the specified parameters.
@@ -199,7 +211,7 @@ class SshAgent(SshBase):
             :param user: The registered name of the user role to use to lookup the credentials for running the command.
             :param pty_params: The pty parameters to use to request a PTY when running the command.
             :param aspects: The run aspects to use when running the command.
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
             :param stdin: Optional text written to the standard input of the command (UTF-8, exactly as given, so
                           add the trailing newline a program such as ``sudo -S`` expects); the write side of the
                           channel is then shut down so the command sees end-of-file.  Use it to pass a secret off
@@ -243,13 +255,13 @@ class SshAgent(SshBase):
 
         return status, stdout, stderr
 
-    def directory_tree(self, root_dir: str, depth: int = 1, ssh_client: Optional[paramiko.SSHClient] = None) -> dict:
+    def directory_tree(self, root_dir: str, depth: int = 1, ssh_client: Optional[ISshClient] = None) -> dict:
         """
             Method that creates a directory tree for the folder.
 
             :param root_dir: The root directory to scan when creating the tree.
             :param depth: The depth to scan to
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
 
             :returns: A dictionary with a tree of information about the directory tree found on the remote system.
         """
@@ -270,12 +282,12 @@ class SshAgent(SshBase):
 
         return dir_info
 
-    def directory(self, root_dir: str, ssh_client: Optional[paramiko.SSHClient] = None) -> dict:
+    def directory(self, root_dir: str, ssh_client: Optional[ISshClient] = None) -> dict:
         """
             Method that creates a directory listing for the folder.
 
             :param root_dir: The directory to scan when creating the tree.
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
 
             :returns: A dictionary that contains information about the items in the target directory.
         """
@@ -296,12 +308,12 @@ class SshAgent(SshBase):
 
         return dir_info
 
-    def directory_exists(self, remotedir: str, ssh_client: Optional[paramiko.SSHClient] = None) -> bool:
+    def directory_exists(self, remotedir: str, ssh_client: Optional[ISshClient] = None) -> bool:
         """
             Method used to check if a remote directory exists.
 
             :param remotedir: The remote remotedir path to check for existence.
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
 
             :returns: ``True`` if the directory exists, otherwise ``False``.
         """
@@ -322,12 +334,12 @@ class SshAgent(SshBase):
 
         return exists
 
-    def file_exists(self, remotepath: str, ssh_client: Optional[paramiko.SSHClient] = None) -> bool:
+    def file_exists(self, remotepath: str, ssh_client: Optional[ISshClient] = None) -> bool:
         """
             Method used to check if a remote file exists.
 
             :param remotepath: The remote file path to check for existence.
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
 
             :returns: ``True`` if the file exists, otherwise ``False``.
         """
@@ -348,13 +360,13 @@ class SshAgent(SshBase):
 
         return exists
 
-    def file_pull(self, remotepath: str, localpath: str, ssh_client: Optional[paramiko.SSHClient] = None):
+    def file_pull(self, remotepath: str, localpath: str, ssh_client: Optional[ISshClient] = None):
         """
             Method used to pull a remote file to a local file path.
 
             :param remotepath: The remote file path to pull to the local file.
             :param localpath: The local file path to pull the content to.
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
         """
         cleanup_client = False
         try:
@@ -371,13 +383,13 @@ class SshAgent(SshBase):
 
         return
 
-    def file_push(self, localpath: str, remotepath: str, ssh_client: Optional[paramiko.SSHClient] = None):
+    def file_push(self, localpath: str, remotepath: str, ssh_client: Optional[ISshClient] = None):
         """
             Method used to push a local file to a remote file path.
 
             :param localpath: The local file path to push the content of to the remote file.
             :param remotepath: The remote file path to push content to.
-            :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
         """
         cleanup_client = False
         try:

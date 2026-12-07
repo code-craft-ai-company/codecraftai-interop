@@ -7,6 +7,8 @@ import ccai.testbase as testbase
 from ccai.errors.exceptions import ProtocolError
 from ccai.testbase.mocking import create_module_patch
 from ccai.interop.protocols.ssh import sshhelpers
+from ccai.interop.protocols.ssh.backends import paramikobackend
+from ccai.interop.protocols.ssh.backends.nativesshchannel import NativeSshChannel
 from ccai.interop.protocols.ssh.sshhelpers import (
     lookup_entry_type,
     primitive_parse_directory_listing,
@@ -17,8 +19,33 @@ from ccai.interop.protocols.ssh.sshhelpers import (
     ssh_execute_command_in_channel,
 )
 from ccai.interop.protocols.ssh.sshconst import INTERACTIVE_PROMPT_BYTES
-from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, FakeExecClient
+from ccai.testshared.fakes.fake_native_channel import FakeNativeChannel
+from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, make_fake_exec_client
+from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS
 import stat
+
+from ccai.protocols.ssh.sshsftp import SshSFTPAttributes
+
+
+# The tests below that use an SSH object run on both backends (W12 P2): "paramiko" with paramiko-shaped fakes and
+# paramiko's own classes, "native" with the native backend's wrapper types around protocol-ssh shaped fakes.  The
+# text parsing tests (directory listings, decode handlers, RedactedInput) and the primitive_* tests that patch
+# ssh_execute_command use no SSH object, so they have no backend to run on.
+
+
+def make_sftp_attributes(ssh_backend, mode):
+    """
+        The SFTP attributes class of each backend: paramiko.SFTPAttributes, or protocol-ssh's SshSFTPAttributes.
+    """
+    if ssh_backend == "paramiko":
+        attr = paramikobackend.paramiko.SFTPAttributes()
+        attr.st_mode = mode
+        attr.st_uid = 1000
+        attr.st_gid = 1000
+        attr.st_size = 0
+    else:
+        attr = SshSFTPAttributes(size=0, uid=1000, gid=1000, mode=mode, atime=0, mtime=0)
+    return attr
 
 
 class DummySFTPAttr:
@@ -37,6 +64,22 @@ def test_lookup_entry_type():
     link_attr = DummySFTPAttr(stat.S_IFLNK)
     char_attr = DummySFTPAttr(stat.S_IFCHR)
     block_attr = DummySFTPAttr(stat.S_IFBLK)
+
+    testbase.assert_equal(lookup_entry_type("/", "f", file_attr), "file")
+    testbase.assert_equal(lookup_entry_type("/", "d", dir_attr), "dir")
+    testbase.assert_equal(lookup_entry_type("/", "l", link_attr), "link")
+    testbase.assert_equal(lookup_entry_type("/", "c", char_attr), "char")
+    testbase.assert_equal(lookup_entry_type("/", "b", block_attr), "block")
+    return
+
+
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_lookup_entry_type_with_the_sftp_attributes_of_each_backend(ssh_backend):
+    file_attr = make_sftp_attributes(ssh_backend, stat.S_IFREG | 0o644)
+    dir_attr = make_sftp_attributes(ssh_backend, stat.S_IFDIR | 0o755)
+    link_attr = make_sftp_attributes(ssh_backend, stat.S_IFLNK | 0o777)
+    char_attr = make_sftp_attributes(ssh_backend, stat.S_IFCHR)
+    block_attr = make_sftp_attributes(ssh_backend, stat.S_IFBLK)
 
     testbase.assert_equal(lookup_entry_type("/", "f", file_attr), "file")
     testbase.assert_equal(lookup_entry_type("/", "d", dir_attr), "dir")
@@ -77,21 +120,37 @@ class DummyPipe:
 
     def read(self, nbytes, timeout):
         if self.index >= len(self.chunks):
-            raise sshhelpers.paramiko.buffered_pipe.PipeTimeout()
+            raise paramikobackend.paramiko.buffered_pipe.PipeTimeout()
         out = self.chunks[self.index]
         self.index += 1
         return out
 
 
-def test_ssh_execute_command_in_channel_success():
+def make_chunk_channel(ssh_backend, stdout_chunks):
+    """
+        An interactive channel whose output is already buffered: DummyChannel (paramiko-shaped pipes), or a
+        non-blocking FakeNativeChannel in the native backend's NativeSshChannel.
+    """
+    if ssh_backend == "paramiko":
+        rtnval = DummyChannel(stdout_chunks, [])
+    else:
+        fake = FakeNativeChannel(blocking=False)
+        for chunk in stdout_chunks:
+            fake.feed(chunk)
+        rtnval = NativeSshChannel(fake)
+    return rtnval
+
+
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_in_channel_success(ssh_backend):
     chunks = [
         b"cmd\n", b"out\n" + INTERACTIVE_PROMPT_BYTES,
         b"echo $?\n", b"0\n" + INTERACTIVE_PROMPT_BYTES,
     ]
-    chan = DummyChannel([chunks[0] + chunks[1]], [])
+    chan = make_chunk_channel(ssh_backend, [chunks[0] + chunks[1]])
     # For the recursive status check call, use second set of chunks
     status_chunks = [chunks[2] + chunks[3]]
-    chan_status = DummyChannel(status_chunks, [])
+    chan_status = make_chunk_channel(ssh_backend, status_chunks)
 
     # Patch status helper so that the exit-status check uses the dedicated status channel
     def status_side_effect(channel, *, read_timeout, inactivity_timeout, inactivity_interval, chunk_size):
@@ -157,8 +216,8 @@ class ScriptedChannel:
     """
 
     def __init__(self, script):
-        self.in_buffer = sshhelpers.paramiko.buffered_pipe.BufferedPipe()
-        self.in_stderr_buffer = sshhelpers.paramiko.buffered_pipe.BufferedPipe()
+        self.in_buffer = paramikobackend.paramiko.buffered_pipe.BufferedPipe()
+        self.in_stderr_buffer = paramikobackend.paramiko.buffered_pipe.BufferedPipe()
         self.sent = []
         self._script = script
 
@@ -172,15 +231,28 @@ class ScriptedChannel:
                 time.sleep(delay)
                 self.in_buffer.feed(chunk)
 
-        threading.Thread(target=feed, daemon=True).start()
+        threading.Thread(target=feed, name="scripted-channel-feeder", daemon=True).start()
 
 
-def test_interactive_command_is_not_slowed_by_stderr_polling():
+def make_scripted_channel(ssh_backend, script):
+    """
+        An interactive channel fed by a script once the command is sent: ScriptedChannel (paramiko BufferedPipe), or
+        a FakeNativeChannel in the native backend's NativeSshChannel.
+    """
+    if ssh_backend == "paramiko":
+        rtnval = ScriptedChannel(script)
+    else:
+        rtnval = NativeSshChannel(FakeNativeChannel(script=script))
+    return rtnval
+
+
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_interactive_command_is_not_slowed_by_stderr_polling(ssh_backend):
     """
         MYT-039: a command whose output and prompt arrive at once returns without waiting on the
         (always empty) stderr pipe of the pty channel.
     """
-    chan = ScriptedChannel([(0, b"true\r\n" + INTERACTIVE_PROMPT_BYTES)])
+    chan = make_scripted_channel(ssh_backend, [(0, b"true\r\n" + INTERACTIVE_PROMPT_BYTES)])
     start = time.time()
     ssh_execute_command_in_channel(chan, "true", read_timeout=2, inactivity_timeout=10, status_check=True)
     elapsed = time.time() - start
@@ -188,22 +260,24 @@ def test_interactive_command_is_not_slowed_by_stderr_polling():
     return
 
 
-def test_interactive_command_silent_longer_than_read_timeout_is_not_cut_off():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_interactive_command_silent_longer_than_read_timeout_is_not_cut_off(ssh_backend):
     """
         MYT-039: a command may stay silent for longer than read_timeout; only inactivity_timeout ends the wait.
     """
     command = "sleep 3; echo done"
-    chan = ScriptedChannel([(0, command.encode() + b"\r\n"), (3.0, b"done\r\n" + INTERACTIVE_PROMPT_BYTES)])
+    chan = make_scripted_channel(ssh_backend, [(0, command.encode() + b"\r\n"), (3.0, b"done\r\n" + INTERACTIVE_PROMPT_BYTES)])
     result = ssh_execute_command_in_channel(chan, command, read_timeout=0.5, inactivity_timeout=10, status_check=True)
     testbase.assert_equal(result, (0, "done", ""))
     return
 
 
-def test_interactive_command_inactivity_timeout_raises():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_interactive_command_inactivity_timeout_raises(ssh_backend):
     """
         MYT-039: a command that never returns to the prompt raises TimeoutError after inactivity_timeout.
     """
-    chan = ScriptedChannel([(0, b"sleep 100\r\n")])
+    chan = make_scripted_channel(ssh_backend, [(0, b"sleep 100\r\n")])
     raised = False
     start = time.time()
     try:
@@ -216,32 +290,35 @@ def test_interactive_command_inactivity_timeout_raises():
     return
 
 
-def test_exit_status_parsed_through_bracketed_paste_sequences():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_exit_status_parsed_through_bracketed_paste_sequences(ssh_backend):
     """
         MYT-040: bash >= 5.1 on a vt100 pty wraps every command in bracketed paste mode switches.
     """
-    chan = ScriptedChannel([(0, b"echo $?\r\n\x1b[?2004l\r0\r\n\x1b[?2004h" + INTERACTIVE_PROMPT_BYTES)])
+    chan = make_scripted_channel(ssh_backend, [(0, b"echo $?\r\n\x1b[?2004l\r0\r\n\x1b[?2004h" + INTERACTIVE_PROMPT_BYTES)])
     status = sshhelpers._get_exit_status_in_channel(chan, read_timeout=0.2, inactivity_timeout=10,
                                                     inactivity_interval=0.1, chunk_size=1024)
     testbase.assert_equal(status, 0)
     return
 
 
-def test_interactive_output_drops_bracketed_paste_sequences():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_interactive_output_drops_bracketed_paste_sequences(ssh_backend):
     """
         MYT-040: the bracketed paste mode switches are not part of the command output.
     """
-    chan = ScriptedChannel([(0, b"true\r\n\x1b[?2004l\r\x1b[?2004h" + INTERACTIVE_PROMPT_BYTES)])
+    chan = make_scripted_channel(ssh_backend, [(0, b"true\r\n\x1b[?2004l\r\x1b[?2004h" + INTERACTIVE_PROMPT_BYTES)])
     result = ssh_execute_command_in_channel(chan, "true", read_timeout=0.2, inactivity_timeout=10, status_check=True)
     testbase.assert_equal(result, (0, "", ""))
     return
 
 
-def test_unparsable_exit_status_raises():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_unparsable_exit_status_raises(ssh_backend):
     """
         MYT-039/MYT-040: an exit status that cannot be read is an error, not status 1.
     """
-    chan = ScriptedChannel([(0, b"echo $?\r\nnot-a-number\r\n" + INTERACTIVE_PROMPT_BYTES)])
+    chan = make_scripted_channel(ssh_backend, [(0, b"echo $?\r\nnot-a-number\r\n" + INTERACTIVE_PROMPT_BYTES)])
     raised = False
     try:
         sshhelpers._get_exit_status_in_channel(chan, read_timeout=0.2, inactivity_timeout=10,
@@ -300,9 +377,10 @@ def test_redacted_input_never_shows_its_content():
     return
 
 
-def test_ssh_execute_command_writes_input_then_shuts_down_write():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_writes_input_then_shuts_down_write(ssh_backend):
     channel = FakeExecChannel(max_send=3)
-    client = FakeExecClient(channel)
+    client = make_fake_exec_client(ssh_backend, channel)
     status, stdout, _ = sshhelpers.ssh_execute_command(client, "cat", input=sshhelpers.create_redacted_input(STDIN_SECRET),
                                                        inactivity_timeout=5, inactivity_interval=0.01, chunk_size=4)
     testbase.assert_equal(status, 0)
@@ -318,9 +396,10 @@ def test_ssh_execute_command_writes_input_then_shuts_down_write():
     return
 
 
-def test_ssh_execute_command_empty_input_sends_only_end_of_file():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_empty_input_sends_only_end_of_file(ssh_backend):
     channel = FakeExecChannel()
-    status, stdout, _ = sshhelpers.ssh_execute_command(FakeExecClient(channel), "cat", input=sshhelpers.create_redacted_input(""),
+    status, stdout, _ = sshhelpers.ssh_execute_command(make_fake_exec_client(ssh_backend, channel), "cat", input=sshhelpers.create_redacted_input(""),
                                                        inactivity_timeout=5, inactivity_interval=0.01)
     testbase.assert_equal(status, 0)
     testbase.assert_equal(stdout, "")
@@ -328,21 +407,23 @@ def test_ssh_execute_command_empty_input_sends_only_end_of_file():
     return
 
 
-def test_ssh_execute_command_does_not_send_to_a_closed_channel():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_does_not_send_to_a_closed_channel(ssh_backend):
     """
         A command that finished and closed its channel before reading its input does not make the send fail.
     """
     channel = FakeExecChannel(closed_before_input=True)
-    status, _, _ = sshhelpers.ssh_execute_command(FakeExecClient(channel), "true", input=sshhelpers.create_redacted_input(STDIN_SECRET),
+    status, _, _ = sshhelpers.ssh_execute_command(make_fake_exec_client(ssh_backend, channel), "true", input=sshhelpers.create_redacted_input(STDIN_SECRET),
                                                   inactivity_timeout=5, inactivity_interval=0.01)
     testbase.assert_equal(status, 0)
     testbase.assert_equal(len(channel.sent), 0)
     return
 
 
-def test_ssh_execute_command_without_input_does_not_shut_down_write():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_without_input_does_not_shut_down_write(ssh_backend):
     channel = FakeExecChannel(closed_before_input=True)
-    sshhelpers.ssh_execute_command(FakeExecClient(channel), "true", inactivity_timeout=5, inactivity_interval=0.01)
+    sshhelpers.ssh_execute_command(make_fake_exec_client(ssh_backend, channel), "true", inactivity_timeout=5, inactivity_interval=0.01)
     testbase.assert_equal(channel.write_shut, False)
     testbase.assert_equal(len(channel.sent), 0)
     return
