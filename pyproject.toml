@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-interop"
-version = "1.7.0"
+version = "1.8.0"
 description = "Code Craft AI - Interop Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -19,7 +19,7 @@ dependencies = [
     "psutil>=7.2.1,<8.0.0",
     "requests>=2.32.3,<3.0.0",
     "click>=8.2.1,<9.0.0",
-    "codecraftai-foundations>=1.0.0,<2.0.0",
+    "codecraftai-foundations>=1.5.0,<2.0.0",
     "codecraftai-runtime>=1.0.0,<2.0.0",
     "codecraftai-credentials>=1.0.0,<2.0.0",
     "codecraftai-networking>=1.0.0,<2.0.0",
