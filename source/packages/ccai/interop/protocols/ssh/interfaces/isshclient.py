@@ -20,8 +20,8 @@ from ccai.interop.protocols.ssh.interfaces.isshtransport import ISshTransport
 class ISshClient(Protocol):
     """
         A connected SSH client with the methods of ``paramiko.SSHClient`` that interop and its callers use (the
-        ``ssh_client=`` parameters of :class:`SshAgent`).  ``paramiko.SSHClient`` (the ``paramiko`` backend) and
-        :class:`NativeSshClient` (the ``native`` backend) both match it.  Clients are created and connected by
+        ``ssh_client=`` parameters of :class:`SshAgent`).  :class:`NativeSshClient` (the ``native`` backend) matches
+        it; paramiko's ``SSHClient`` is not accepted since interop 2.0.  Clients are created and connected by
         :meth:`SshBackend.create_client` and :meth:`SshBackend.connect`.
     """
 

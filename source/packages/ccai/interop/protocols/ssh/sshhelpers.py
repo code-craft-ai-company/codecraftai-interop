@@ -126,7 +126,7 @@ def primitive_list_directory(ssh_client: ISshClient, directory: str) -> dict:
         by running the 'ls -al' commands on the directory.  This is required if the SSH
         server does not support sftp.
 
-        :param ssh_client: A connected client (:class:`ISshClient`, paramiko or native backend)
+        :param ssh_client: A connected client (:class:`ISshClient`)
                            to the remote server.
         :param directory: The remote directory to get a list catalog for.
 
@@ -156,7 +156,7 @@ def primitive_list_tree(ssh_client: ISshClient, treeroot: str, max_depth: int=1)
         in a directory tree by running 'ls -al' commands on the directory tree.  This is
         required if the SSH server does not support sftp.
 
-        :param ssh_client: A connected client (:class:`ISshClient`, paramiko or native backend)
+        :param ssh_client: A connected client (:class:`ISshClient`)
                            to the remote server.
         :param treeroot: The remote root directory to get a directory tree catalog for.
         :param max_depth: The maximum descent depth to go to when building the tree catalog.
@@ -480,7 +480,7 @@ def ssh_execute_command(ssh_client: ISshClient, command: str, pty_params=None,
         in order to have better control over the timeouts and to make sure all the checks are sequenced properly in order
         to prevent SSH lockups.
 
-        :param ssh_client: The connected client (:class:`ISshClient`, paramiko or native backend) to utilize when running the command.
+        :param ssh_client: The connected client (:class:`ISshClient`) to utilize when running the command.
         :param command: The commandline to run.
         :param inactivity_timeout: The timeout for the channel for the ssh transaction.
         :param inactivity_interval: The retry interval to wait for the channel to have data ready.
@@ -642,7 +642,7 @@ def _ssh_execute_command_in_channel_imp(ssh_channel: ISshChannel, command: str, 
     """
         Core implementation that executes a command in a channel and returns raw output buffers.
         
-        :param ssh_channel: The interactive channel (:class:`ISshChannel`, paramiko or native backend) to utilize when running the command.
+        :param ssh_channel: The interactive channel (:class:`ISshChannel`) to utilize when running the command.
         :param command: The commandline to run.
         :param read_timeout: The longest single wait on the channel pipe.
         :param inactivity_timeout: The time in seconds without any output after which a :class:`TimeoutError` is raised.
@@ -750,7 +750,7 @@ def ssh_execute_command_in_channel(ssh_channel: ISshChannel, command: str, read_
         in order to have better control over the timeouts and to make sure all the checks are sequenced properly in order
         to prevent SSH lockups.
 
-        :param ssh_channel: The interactive channel (:class:`ISshChannel`, paramiko or native backend) to utilize when running the command.
+        :param ssh_channel: The interactive channel (:class:`ISshChannel`) to utilize when running the command.
         :param command: The commandline to run.
         :param read_timeout: The longest single wait on the channel pipe; a command may stay silent for up to
                              ``inactivity_timeout`` seconds.

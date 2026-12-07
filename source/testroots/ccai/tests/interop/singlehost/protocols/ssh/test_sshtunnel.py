@@ -12,8 +12,8 @@ from ccai.interop.protocols.ssh import sshtunnel
 from ccai.interop.protocols.ssh.backends.nativesshclient import NativeSshClient
 from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS
 
-# The tunnel tests run with the client of each backend (W12 P2): the dummy client itself (paramiko-shaped), or
-# the dummy behind the native backend's NativeSshClient, whose transport and channels wrap the dummy's.
+# The tunnel tests run with the client of each backend (SSH_TEST_BACKENDS; native only since interop 2.0): the
+# dummy behind the native backend's NativeSshClient, whose transport and channels wrap the dummy's.
 # test_connection_string_round_trips_special_characters only formats a string, with no client.
 
 

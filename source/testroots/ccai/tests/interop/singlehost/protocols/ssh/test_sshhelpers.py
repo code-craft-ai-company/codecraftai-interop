@@ -1,13 +1,11 @@
 import os
 import tempfile
-import threading
 import time
 
 import ccai.testbase as testbase
 from ccai.errors.exceptions import ProtocolError
 from ccai.testbase.mocking import create_module_patch
 from ccai.interop.protocols.ssh import sshhelpers
-from ccai.interop.protocols.ssh.backends import paramikobackend
 from ccai.interop.protocols.ssh.backends.nativesshchannel import NativeSshChannel
 from ccai.interop.protocols.ssh.sshhelpers import (
     lookup_entry_type,
@@ -27,24 +25,17 @@ import stat
 from ccai.protocols.ssh.sshsftp import SshSFTPAttributes
 
 
-# The tests below that use an SSH object run on both backends (W12 P2): "paramiko" with paramiko-shaped fakes and
-# paramiko's own classes, "native" with the native backend's wrapper types around protocol-ssh shaped fakes.  The
+# The tests below that use an SSH object run on each SSH backend (SSH_TEST_BACKENDS; native only since interop 2.0)
+# with the native backend's wrapper types around protocol-ssh shaped fakes.  The
 # text parsing tests (directory listings, decode handlers, RedactedInput) and the primitive_* tests that patch
 # ssh_execute_command use no SSH object, so they have no backend to run on.
 
 
 def make_sftp_attributes(ssh_backend, mode):
     """
-        The SFTP attributes class of each backend: paramiko.SFTPAttributes, or protocol-ssh's SshSFTPAttributes.
+        The SFTP attributes class of the native backend: protocol-ssh's SshSFTPAttributes.
     """
-    if ssh_backend == "paramiko":
-        attr = paramikobackend.paramiko.SFTPAttributes()
-        attr.st_mode = mode
-        attr.st_uid = 1000
-        attr.st_gid = 1000
-        attr.st_size = 0
-    else:
-        attr = SshSFTPAttributes(size=0, uid=1000, gid=1000, mode=mode, atime=0, mtime=0)
+    attr = SshSFTPAttributes(size=0, uid=1000, gid=1000, mode=mode, atime=0, mtime=0)
     return attr
 
 
@@ -103,41 +94,15 @@ def test_primitive_parse_directory_listing():
     return
 
 
-class DummyChannel:
-    def __init__(self, stdout_chunks, stderr_chunks=None):
-        self.sent = []
-        self.in_buffer = DummyPipe(stdout_chunks)
-        self.in_stderr_buffer = DummyPipe(stderr_chunks or [])
-
-    def sendall(self, data):
-        self.sent.append(data)
-
-
-class DummyPipe:
-    def __init__(self, chunks):
-        self.chunks = list(chunks)
-        self.index = 0
-
-    def read(self, nbytes, timeout):
-        if self.index >= len(self.chunks):
-            raise paramikobackend.paramiko.buffered_pipe.PipeTimeout()
-        out = self.chunks[self.index]
-        self.index += 1
-        return out
-
-
 def make_chunk_channel(ssh_backend, stdout_chunks):
     """
-        An interactive channel whose output is already buffered: DummyChannel (paramiko-shaped pipes), or a
-        non-blocking FakeNativeChannel in the native backend's NativeSshChannel.
+        An interactive channel whose output is already buffered: a non-blocking FakeNativeChannel in the native
+        backend's NativeSshChannel.
     """
-    if ssh_backend == "paramiko":
-        rtnval = DummyChannel(stdout_chunks, [])
-    else:
-        fake = FakeNativeChannel(blocking=False)
-        for chunk in stdout_chunks:
-            fake.feed(chunk)
-        rtnval = NativeSshChannel(fake)
+    fake = FakeNativeChannel(blocking=False)
+    for chunk in stdout_chunks:
+        fake.feed(chunk)
+    rtnval = NativeSshChannel(fake)
     return rtnval
 
 
@@ -209,40 +174,12 @@ def test_primitive_file_pull_and_push():
     return
 
 
-class ScriptedChannel:
-    """
-        Stand-in for a paramiko interactive channel: real BufferedPipe objects for stdout and stderr,
-        fed by a scripted list of (delay_seconds, bytes) chunks once the command is sent.
-    """
-
-    def __init__(self, script):
-        self.in_buffer = paramikobackend.paramiko.buffered_pipe.BufferedPipe()
-        self.in_stderr_buffer = paramikobackend.paramiko.buffered_pipe.BufferedPipe()
-        self.sent = []
-        self._script = script
-
-    def sendall(self, data):
-        self.sent.append(data)
-        script = self._script
-        self._script = []
-
-        def feed():
-            for delay, chunk in script:
-                time.sleep(delay)
-                self.in_buffer.feed(chunk)
-
-        threading.Thread(target=feed, name="scripted-channel-feeder", daemon=True).start()
-
-
 def make_scripted_channel(ssh_backend, script):
     """
-        An interactive channel fed by a script once the command is sent: ScriptedChannel (paramiko BufferedPipe), or
-        a FakeNativeChannel in the native backend's NativeSshChannel.
+        An interactive channel fed by a script once the command is sent: a FakeNativeChannel in the native backend's
+        NativeSshChannel.
     """
-    if ssh_backend == "paramiko":
-        rtnval = ScriptedChannel(script)
-    else:
-        rtnval = NativeSshChannel(FakeNativeChannel(script=script))
+    rtnval = NativeSshChannel(FakeNativeChannel(script=script))
     return rtnval
 
 

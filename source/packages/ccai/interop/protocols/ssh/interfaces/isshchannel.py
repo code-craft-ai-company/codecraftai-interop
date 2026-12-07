@@ -17,10 +17,9 @@ from typing import Optional, Protocol, Union
 class ISshChannel(Protocol):
     """
         An SSH channel (a session, an exec command, a shell or a 'direct-tcpip' connection) with the methods of
-        ``paramiko.Channel`` that interop uses.  ``paramiko.Channel`` and the ``native`` backend's
-        :class:`NativeSshChannel` both match it.
+        ``paramiko.Channel`` that interop uses.  The ``native`` backend's :class:`NativeSshChannel` matches it.
 
-        Reading with a timeout differs between the libraries, so interop reads through
+        Reading with a timeout is backend specific, so interop reads through
         :meth:`SshBackend.read_channel` instead of a method of the channel.
     """
 

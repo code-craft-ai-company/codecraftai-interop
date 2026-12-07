@@ -1,13 +1,13 @@
 """
     .. module:: __init__
     :platform: Darwin, Linux, Unix, Windows
-    :synopsis: The SSH backends of interop (W12 P2): ``paramikobackend`` (paramiko, the default) and
-               ``nativebackend`` (codecraftai-protocol-ssh).
+    :synopsis: The SSH backend of interop: ``nativebackend`` (codecraftai-protocol-ssh; the only backend since
+               interop 2.0, which removed ``paramikobackend``).
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 
-    The modules are imported on demand by :func:`ccai.interop.protocols.ssh.sshbackend.get_ssh_backend`; nothing is
-    imported here, so using one backend never imports the other backend's library.
+    The module is imported on demand by :func:`ccai.interop.protocols.ssh.sshbackend.get_ssh_backend`; nothing is
+    imported here.
 """
 
 __author__ = "Myron Walker"

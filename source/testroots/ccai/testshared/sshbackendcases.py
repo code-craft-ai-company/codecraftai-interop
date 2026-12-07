@@ -1,7 +1,7 @@
 """
     .. module:: sshbackendcases
     :platform: Darwin, Linux, Unix, Windows
-    :synopsis: Helpers that run the interop SSH tests on both SSH backends (W12 P2).
+    :synopsis: Helpers that run the interop SSH tests on each SSH backend (W12 P2; native only since interop 2.0).
 
     :data:`SSH_TEST_BACKENDS` is the table of backends every backend-dependent SSH test runs on; use it with
     ``testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)``.  Tests that must be skipped as a whole on some hosts
@@ -19,10 +19,10 @@ import threading
 import time
 
 from ccai.errors.exceptions import ConfigurationError, SemanticError
-from ccai.interop.protocols.ssh.sshbackend import SSH_BACKEND_NATIVE, SSH_BACKEND_PARAMIKO
+from ccai.interop.protocols.ssh.sshbackend import SSH_BACKEND_NATIVE
 
-# Every backend-dependent SSH test runs on each of these.
-SSH_TEST_BACKENDS = (SSH_BACKEND_PARAMIKO, SSH_BACKEND_NATIVE)
+# Every backend-dependent SSH test runs on each of these (interop 2.0 removed "paramiko").
+SSH_TEST_BACKENDS = (SSH_BACKEND_NATIVE,)
 
 # How long the threads a test started get to end after it closed its servers and clients.
 THREAD_EXIT_GRACE = 5.0

@@ -10,7 +10,9 @@
     * ``process=True`` (POSIX): :class:`SshProcessHandler` runs real programs as the current user, ``/bin/sh -c`` for
       exec requests and ``bash --norc --noprofile -i`` on a pseudo-terminal for shell requests (through a small
       wrapper shell), in a private working directory.  Exec command ``reboot`` is never run: it drops the connection
-      instead, which is what a client sees of a reboot.
+      instead, which is what a client sees of a reboot.  ``exec_mode="status_first"`` sends the exit status
+      before the second half of stdout, which is what OpenSSH does whenever stdout is still queued behind the
+      channel window when the child is reaped (MYT-038).
     * ``process=False`` (every platform): a handler that answers a few commands in Python (``echo``, ``cat``,
       ``exit``, ``stderr``, ``whoami``, ``reboot``), so the backend tests also run on Windows.
 
@@ -29,8 +31,10 @@ import base64
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
+import time
 
 from ccai.protocols.ssh.sshhostkeys import format_known_hosts_name
 from ccai.protocols.ssh.sshkeys import SshEd25519Key
@@ -52,7 +56,7 @@ LOOPBACK = "127.0.0.1"
 PROCESS_HANDLER_SUPPORTED = os.name == "posix" and shutil.which("bash") is not None
 
 # The wrapper shell of the process handler: exec requests ('-c <command>') run in /bin/sh, shell requests start
-# bash without rc files on the pseudo-terminal, as the paramiko loopback server does.
+# bash without rc files on the pseudo-terminal.
 SHELL_WRAPPER = "\n".join([
     "#!/bin/sh",
     "if [ \"$1\" = \"-c\" ]; then",
@@ -64,6 +68,11 @@ SHELL_WRAPPER = "\n".join([
 
 # The exec command that simulates a reboot: the server drops the connection without an exit status.
 REBOOT_COMMAND = b"reboot"
+
+# The exec modes of the process handler: the program's own order, or the exit status before the second half of
+# stdout (OpenSSH with stdout queued behind the channel window, MYT-038).
+EXEC_MODE_NORMAL = "normal"
+EXEC_MODE_STATUS_FIRST = "status_first"
 
 _HOST_KEY = None
 _HOST_KEY_LOCK = threading.Lock()
@@ -200,9 +209,38 @@ class EmbeddedProcessHandler(_EmbeddedAuthMixin, SshProcessHandler):
         if command.strip() == REBOOT_COMMAND:
             self._drop_connection()
             rtnval = None
+        elif self._settings.exec_mode == EXEC_MODE_STATUS_FIRST:
+            rtnval = self._run_status_first(channel, command)
         else:
             rtnval = SshProcessHandler.run_exec_request(self, channel, command)
         return rtnval
+
+    def _run_status_first(self, channel, command):
+        """
+            Runs the command to its end, then sends the first half of stdout, stderr, the exit status and only then
+            the second half of stdout, and closes the channel itself (so nothing is sent twice when the server
+            finishes the channel).  The pauses let the client drain the first half, so its queue is momentarily
+            empty when the exit status arrives.
+        """
+        settings = self._settings
+        proc = subprocess.run(["/bin/sh", "-c", command.decode("utf-8", errors="surrogateescape")],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              cwd=settings.root, env=settings.process_environment())
+        head, tail = proc.stdout[: len(proc.stdout) // 2], proc.stdout[len(proc.stdout) // 2:]
+        channel.stdout.write(head)
+        if len(proc.stderr) > 0:
+            channel.stderr.write(proc.stderr)
+        time.sleep(0.3)
+        channel.send_exit_status(proc.returncode)
+        time.sleep(0.3)
+        try:
+            channel.stdout.write(tail)
+            channel.shutdown_write()
+        except OSError:
+            # The client closed the channel at the exit status: that is the truncation the test detects.
+            pass
+        channel.close()
+        return proc.returncode
 
 
 class EmbeddedPythonHandler(_EmbeddedAuthMixin, SshServerHandler):
@@ -261,16 +299,18 @@ class EmbeddedSshServer:
         :param allowed_auths: The authentication methods the server offers.
         :param process: True for the process handler (real programs, POSIX), False for the Python handler.
         :param host_key: The host key; a key shared by the process when ``None``.
+        :param exec_mode: :data:`EXEC_MODE_NORMAL`, or :data:`EXEC_MODE_STATUS_FIRST` (process handler only).
     """
 
     def __init__(self, users: Optional[Dict[str, str]] = None, authorized_keys: Sequence[str] = (),
                  key_users: Sequence[str] = ("tester",), allowed_auths: Sequence[str] = ("publickey", "password"),
-                 process: bool = True, host_key=None):
+                 process: bool = True, host_key=None, exec_mode: str = EXEC_MODE_NORMAL):
         self.users = dict(users) if users is not None else {"tester": "pw"}
         self.key_users = tuple(key_users)
         self.allowed_auths = tuple(allowed_auths)
         self.process = process
         self.host_key = host_key if host_key is not None else shared_host_key()
+        self.exec_mode = exec_mode
         self.authorized_keys = SshAuthorizedKeys()
         for line in authorized_keys:
             self.authorized_keys.add_line(line)
@@ -304,6 +344,13 @@ class EmbeddedSshServer:
     def forwarded(self) -> List[tuple]:
         with self.record.lock:
             rtnval = list(self.record.forwarded)
+        return rtnval
+
+    def process_environment(self) -> Dict[str, str]:
+        """
+            :returns: The base environment of the programs the process handler runs.
+        """
+        rtnval = {"PATH": os.environ.get("PATH", os.defpath), "HOME": self.root, "LANG": "C"}
         return rtnval
 
     def known_hosts_line(self) -> str:
@@ -345,7 +392,7 @@ class EmbeddedSshServer:
                 "login_shell": False,
                 "cwd": self.root,
                 "kill_grace": 1.0,
-                "base_environment": {"PATH": os.environ.get("PATH", os.defpath), "HOME": self.root, "LANG": "C"}
+                "base_environment": self.process_environment()
             }
 
             def handler_factory():

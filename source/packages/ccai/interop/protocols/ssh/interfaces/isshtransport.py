@@ -19,7 +19,7 @@ from ccai.interop.protocols.ssh.interfaces.isshchannel import ISshChannel
 class ISshTransport(Protocol):
     """
         The transport of a connected SSH client with the methods of ``paramiko.Transport`` that interop uses.
-        ``paramiko.Transport`` and the ``native`` backend's :class:`NativeSshTransport` both match it.
+        The ``native`` backend's :class:`NativeSshTransport` matches it.
     """
 
     sock: Any

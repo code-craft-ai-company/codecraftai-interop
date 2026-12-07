@@ -76,7 +76,7 @@ class SshSession(SshBase):
                                      to auto-accept them for ephemeral lab devices (no MITM protection).
             :param known_hosts_path: Optional known_hosts file loaded in addition to the system one.
             :param aspects: Default command aspects for operations.
-            :param backend: The SSH backend, ``"paramiko"`` or ``"native"``; ``None`` resolves it from the
+            :param backend: The SSH backend, ``"native"`` (the only one since interop 2.0); ``None`` resolves it from the
                             credential's ``ssh_backend`` attribute, ``CCAI_SSH_BACKEND`` or the default
                             ``"native"`` (see :class:`SshBase`).
         """

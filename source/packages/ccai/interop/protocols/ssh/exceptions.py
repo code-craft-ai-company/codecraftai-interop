@@ -34,8 +34,8 @@ class SshError(Exception):
         interop's own ``except`` clauses, so interop does not depend on the classes of an SSH library.
 
         The ``native`` backend (codecraftai-protocol-ssh) raises these classes for protocol, authentication, host key
-        and channel failures.  The ``paramiko`` backend lets paramiko's own exceptions through unchanged, as before
-        (see :attr:`SshBackend.error_types` for the classes each backend raises).
+        and channel failures.  Since interop 2.0 (paramiko removed) no paramiko exception is raised; the
+        "(paramiko: ...)" notes below name the paramiko classes each one replaces.
     """
     pass
 

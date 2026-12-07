@@ -11,7 +11,8 @@
     errors (:class:`SshAuthenticationError`, :class:`SshHostKeyError`, :class:`SshChannelOpenError`,
     :class:`SshError`, :class:`SshTimeout`).
 
-    Differences from the ``paramiko`` backend, all on the secure side or bounded by the aspects (D2, D31, D65):
+    Differences from the ``paramiko`` backend of interop 1.x (removed in 2.0), all on the secure side or bounded by
+    the aspects (D2, D31, D65):
 
     * the ssh-agent is only used when the credential's ``allow_agent`` is ``True`` (paramiko's default would also
       use it for ``None``);

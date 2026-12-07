@@ -17,8 +17,8 @@ from typing import Optional, Protocol
 class ISshSftpAttributes(Protocol):
     """
         The attributes of a remote file, with the field names of ``paramiko.SFTPAttributes`` and :func:`os.stat`.
-        A field is ``None`` when the server did not send it.  ``paramiko.SFTPAttributes`` and the ``native``
-        backend's :class:`NativeSshSftpAttributes` both match it.
+        A field is ``None`` when the server did not send it.  The ``native`` backend's
+        :class:`NativeSshSftpAttributes` matches it.
     """
 
     st_mode: Optional[int]
