@@ -1,12 +1,16 @@
 """
     .. module:: fake_ssh_exec
     :platform: Darwin, Linux, Unix, Windows
-    :synopsis: A fake paramiko exec channel that records what would go on the wire.
+    :synopsis: A fake paramiko-shaped exec channel that records what would go on the wire.
 
     :class:`FakeExecClient` stands in for a connected :class:`paramiko.SSHClient`; its transport opens a
     :class:`FakeExecChannel` that records the command, every chunk sent to the command's standard input and the
     order of the send / shutdown_write events.  Like ``cat``, the channel echoes its standard input to stdout once
     the write side is shut down.  No socket is opened.
+
+    :func:`make_fake_exec_client` gives the client of either SSH backend: the paramiko-shaped fake itself, or the
+    fake behind the ``native`` backend's :class:`NativeSshClient` wrapper (whose transport and channels wrap the
+    fake's), so the same test runs through each backend's code path.
 """
 
 from typing import List, Optional
@@ -103,7 +107,8 @@ class FakeExecTransport:
         self.sock = FakeSocket()
         return
 
-    def open_session(self, timeout: Optional[float] = None) -> FakeExecChannel:
+    def open_session(self, window_size: Optional[int] = None, max_packet_size: Optional[int] = None,
+                     timeout: Optional[float] = None) -> FakeExecChannel:
         return self._channel
 
 
@@ -121,3 +126,18 @@ class FakeExecClient:
     def close(self):
         self.closed = True
         return
+
+
+def make_fake_exec_client(backend: str, channel: Optional[FakeExecChannel] = None):
+    """
+        :param backend: "paramiko" or "native".
+        :param channel: The channel the client's transport opens; a new :class:`FakeExecChannel` when ``None``.
+
+        :returns: A :class:`FakeExecClient` ("paramiko"), or one wrapped in :class:`NativeSshClient` ("native").
+    """
+    client = FakeExecClient(channel)
+    rtnval = client
+    if backend == "native":
+        from ccai.interop.protocols.ssh.backends.nativesshclient import NativeSshClient
+        rtnval = NativeSshClient(client)
+    return rtnval

@@ -7,12 +7,19 @@ from ccai.interop.protocols.ssh.sshbase import SshBase
 from ccai.interop.protocols.ssh import sshsession
 from ccai.testbase.mocking import create_class_patch, create_module_patch
 from ccai.errors.exceptions import SemanticError, SkipError
-import paramiko
 import socket
 
+from ccai.interop.protocols.ssh.backends import paramikobackend
+from ccai.interop.protocols.ssh.backends.nativesshchannel import NativeSshChannel
+from ccai.testshared.fakes.fake_native_channel import FakeNativeChannel
 from ccai.testshared.fakes.loopback_sshd import LOOPBACK_SSHD_SUPPORTED, LoopbackSshServer
-from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, FakeExecClient
+from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, make_fake_exec_client
+from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, run_on_each_backend
 from ccai.interop.protocols.ssh.sshagent import SshAgent
+
+# Every test of this module that builds an SshSession runs on both backends (W12 P2).  The loopback tests drive
+# each client backend against the paramiko loopback server; test_embedded_sshd.py runs the same scenarios against
+# protocol-ssh's server.  _contains_interactive_prompt is a pure text check with no backend.
 
 
 class DummyClient:
@@ -47,7 +54,7 @@ class DummyBuffer:
 
     def read(self, _size, _timeout):
         self.calls += 1
-        raise paramiko.buffered_pipe.PipeTimeout()
+        raise paramikobackend.paramiko.buffered_pipe.PipeTimeout()
 
 
 class DummyChannel:
@@ -66,16 +73,37 @@ class DummyChannel:
         self.calls.append(("sendall", data))
 
 
-def make_session(interactive=False, basis=None):
+def make_dummy_channel(ssh_backend):
+    """
+        The interactive channel of the dummy transport: DummyChannel (paramiko-shaped, every read times out at
+        once), or a non-blocking FakeNativeChannel in the native backend's NativeSshChannel.
+    """
+    if ssh_backend == "paramiko":
+        rtnval = DummyChannel()
+    else:
+        rtnval = NativeSshChannel(FakeNativeChannel(blocking=False))
+    return rtnval
+
+
+def recorded_calls(channel):
+    if isinstance(channel, NativeSshChannel):
+        rtnval = channel.native.calls
+    else:
+        rtnval = channel.calls
+    return rtnval
+
+
+def make_session(interactive=False, basis=None, backend=None):
     cred = SshCredential(identifier="id", categories=["ssh"], username="u", password="p")
     with create_module_patch(socket, "gethostbyname") as gh:
         gh.configure(return_value="127.0.0.1")
-        sess = SshSession("host", cred, interactive=interactive, basis_session=basis)
+        sess = SshSession("host", cred, interactive=interactive, basis_session=basis, backend=backend)
     return sess
 
 
-def test_enter_non_interactive_sets_runner() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_enter_non_interactive_sets_runner(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     dummy = DummyClient()
     calls = []
     session._create_client = lambda: (calls.append(1) or dummy)
@@ -89,11 +117,17 @@ def test_enter_non_interactive_sets_runner() -> None:
     return
 
 
-def test_enter_interactive_uses_channel() -> None:
-    chan = DummyChannel()
+# The pty request the native channel passes on for get_pty() without arguments (protocol-ssh's defaults, the same
+# values as paramiko's).
+NATIVE_DEFAULT_PTY = {"term": "vt100", "width": 80, "height": 24, "width_pixels": 0, "height_pixels": 0}
+
+
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_enter_interactive_uses_channel(ssh_backend) -> None:
+    chan = make_dummy_channel(ssh_backend)
     trans = DummyTransport(chan)
     client = DummyClient(trans)
-    session = make_session(interactive=True)
+    session = make_session(interactive=True, backend=ssh_backend)
     session._create_client = lambda: client
 
     session.__enter__()
@@ -101,16 +135,17 @@ def test_enter_interactive_uses_channel() -> None:
     testbase.assert_equal(session._ssh_runner, chan)
     testbase.assert_equal(trans.open_calls, [session._aspects.inactivity_timeout])
     expected = [
-        ("get_pty", {}),
+        ("get_pty", {} if ssh_backend == "paramiko" else NATIVE_DEFAULT_PTY),
         ("invoke_shell",),
         ("sendall", f"export PS1={INTERACTIVE_PROMPT}\n"),
     ]
-    testbase.assert_equal(chan.calls, expected)
+    testbase.assert_equal(recorded_calls(chan), expected)
     return
 
 
-def test_close_closes_owned_client() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_close_closes_owned_client(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     client = DummyClient()
     session._ssh_client = client
 
@@ -120,11 +155,12 @@ def test_close_closes_owned_client() -> None:
     return
 
 
-def test_close_shared_does_not_close() -> None:
-    basis = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_close_shared_does_not_close(ssh_backend) -> None:
+    basis = make_session(backend=ssh_backend)
     client = DummyClient()
     basis._ssh_client = client
-    session = make_session(basis=basis)
+    session = make_session(basis=basis, backend=ssh_backend)
     session._ssh_client = client
 
     session.close()
@@ -133,8 +169,9 @@ def test_close_shared_does_not_close() -> None:
     return
 
 
-def test_exit_calls_close_and_returns_false() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_exit_calls_close_and_returns_false(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     calls = []
     session.close = lambda: calls.append(1)
 
@@ -145,8 +182,9 @@ def test_exit_calls_close_and_returns_false() -> None:
     return
 
 
-def test_run_cmd_delegates_to__run_cmd() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_delegates_to__run_cmd(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     session._ssh_runner = object()
     called = []
 
@@ -172,8 +210,9 @@ def test_run_cmd_delegates_to__run_cmd() -> None:
     return
 
 
-def test_directory_methods_delegate_to_base() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_directory_methods_delegate_to_base(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     session._ssh_client = object()
     calls = []
     session._directory = lambda c, p: calls.append(("dir", c, p)) or {}
@@ -205,8 +244,9 @@ def test_directory_methods_delegate_to_base() -> None:
     return
 
 
-def test_open_session_with_basis_session() -> None:
-    base = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_open_session_with_basis_session(ssh_backend) -> None:
+    base = make_session(backend=ssh_backend)
     aspects = AspectsCmd(connection_timeout=1)
     with create_module_patch(socket, "gethostbyname") as gh:
         gh.configure(return_value="127.0.0.1")
@@ -220,11 +260,12 @@ def test_open_session_with_basis_session() -> None:
     return
 
 
-def test_create_client_uses_basis() -> None:
-    basis = make_session()
-    dummy = DummyClient(DummyTransport(DummyChannel()))
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_create_client_uses_basis(ssh_backend) -> None:
+    basis = make_session(backend=ssh_backend)
+    dummy = DummyClient(DummyTransport(make_dummy_channel(ssh_backend)))
     basis._ssh_client = dummy
-    session = make_session(basis=basis)
+    session = make_session(basis=basis, backend=ssh_backend)
 
     client = session._create_client()
 
@@ -232,8 +273,9 @@ def test_create_client_uses_basis() -> None:
     return
 
 
-def test_create_client_calls_base() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_create_client_calls_base(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     dummy = DummyClient()
     called = []
 
@@ -251,8 +293,9 @@ def test_create_client_calls_base() -> None:
     return
 
 
-def test_ssh_execute_command_uses_interactive_helpers() -> None:
-    session = make_session(interactive=True)
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_uses_interactive_helpers(ssh_backend) -> None:
+    session = make_session(interactive=True, backend=ssh_backend)
     chan = object()
     with create_module_patch(sshsession, "ssh_execute_command_in_channel") as ceic:
         with create_module_patch(sshsession, "ssh_execute_command") as ce:
@@ -264,8 +307,9 @@ def test_ssh_execute_command_uses_interactive_helpers() -> None:
     return
 
 
-def test_ssh_execute_command_non_interactive() -> None:
-    session = make_session(interactive=False)
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_ssh_execute_command_non_interactive(ssh_backend) -> None:
+    session = make_session(interactive=False, backend=ssh_backend)
     client = object()
     with create_module_patch(sshsession, "ssh_execute_command_in_channel") as ceic:
         with create_module_patch(sshsession, "ssh_execute_command") as ce:
@@ -299,14 +343,19 @@ def test_session_user_credential_is_used_to_authenticate() -> None:
         MYT-346: a session created with session_user authenticates with that user's credential.
     """
     _require_loopback_sshd()
-    users = {"tester": "pw", "admin": "apw"}
-    with LoopbackSshServer(users=users) as srv:
-        session = SshSession("127.0.0.1", _loopback_cred(), users={"admin": _loopback_cred("admin", "apw")}, port=srv.port,
-                             session_user="admin", verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
-        with session:
-            session.run_cmd("true", aspects=LOOPBACK_ASPECTS)
-        authenticated = list(srv.authenticated_users)
-    testbase.assert_equal(authenticated, ["admin"])
+
+    def case(ssh_backend):
+        users = {"tester": "pw", "admin": "apw"}
+        with LoopbackSshServer(users=users) as srv:
+            session = SshSession("127.0.0.1", _loopback_cred(), users={"admin": _loopback_cred("admin", "apw")}, port=srv.port,
+                                 session_user="admin", verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            with session:
+                session.run_cmd("true", aspects=LOOPBACK_ASPECTS)
+            authenticated = list(srv.authenticated_users)
+        testbase.assert_equal(authenticated, ["admin"])
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -316,16 +365,21 @@ def test_first_interactive_command_returns_its_own_output() -> None:
         so every command reads its own output.
     """
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
-                             verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
-        with session:
-            first = session.run_cmd("echo first", aspects=LOOPBACK_ASPECTS)
-            second = session.run_cmd("echo second", aspects=LOOPBACK_ASPECTS)
-            failed = session.run_cmd("false", exp_status=1, aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal(first, (0, "first", ""))
-    testbase.assert_equal(second, (0, "second", ""))
-    testbase.assert_equal(failed, (1, "", ""))
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
+                                 verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            with session:
+                first = session.run_cmd("echo first", aspects=LOOPBACK_ASPECTS)
+                second = session.run_cmd("echo second", aspects=LOOPBACK_ASPECTS)
+                failed = session.run_cmd("false", exp_status=1, aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal(first, (0, "first", ""))
+        testbase.assert_equal(second, (0, "second", ""))
+        testbase.assert_equal(failed, (1, "", ""))
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -335,14 +389,19 @@ def test_interactive_session_on_default_vt100_pty() -> None:
         are read correctly.
     """
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True,
-                             verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
-        with session:
-            result = session.run_cmd("true", aspects=LOOPBACK_ASPECTS)
-            echoed = session.run_cmd("echo hello", aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal(result, (0, "", ""))
-    testbase.assert_equal(echoed, (0, "hello", ""))
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True,
+                                 verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            with session:
+                result = session.run_cmd("true", aspects=LOOPBACK_ASPECTS)
+                echoed = session.run_cmd("echo hello", aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal(result, (0, "", ""))
+        testbase.assert_equal(echoed, (0, "hello", ""))
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -364,8 +423,9 @@ def test_contains_interactive_prompt_ignores_the_ps1_echo() -> None:
 STDIN_SECRET = "s3cr3t-session-pw"
 
 
-def test_run_cmd_passes_stdin_to__run_cmd() -> None:
-    session = make_session()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_passes_stdin_to__run_cmd(ssh_backend) -> None:
+    session = make_session(backend=ssh_backend)
     session._ssh_runner = object()
     called = []
 
@@ -379,10 +439,11 @@ def test_run_cmd_passes_stdin_to__run_cmd() -> None:
     return
 
 
-def test_non_interactive_session_writes_stdin_to_an_exec_channel() -> None:
-    session = make_session(interactive=False)
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_non_interactive_session_writes_stdin_to_an_exec_channel(ssh_backend) -> None:
+    session = make_session(interactive=False, backend=ssh_backend)
     channel = FakeExecChannel()
-    session._ssh_runner = FakeExecClient(channel)
+    session._ssh_runner = make_fake_exec_client(ssh_backend, channel)
     status, stdout, _ = session.run_cmd("cat", stdin=STDIN_SECRET + "\n",
                                         aspects=AspectsCmd(inactivity_timeout=5, inactivity_interval=0.01))
     testbase.assert_equal(status, 0)
@@ -392,9 +453,10 @@ def test_non_interactive_session_writes_stdin_to_an_exec_channel() -> None:
     return
 
 
-def test_interactive_session_refuses_stdin() -> None:
-    session = make_session(interactive=True)
-    chan = DummyChannel()
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_interactive_session_refuses_stdin(ssh_backend) -> None:
+    session = make_session(interactive=True, backend=ssh_backend)
+    chan = make_dummy_channel(ssh_backend)
     session._ssh_runner = chan
     raised = None
     with create_module_patch(sshsession, "ssh_execute_command_in_channel") as ceic:
@@ -407,12 +469,13 @@ def test_interactive_session_refuses_stdin() -> None:
     testbase.assert_true(raised is not None, "stdin on an interactive session was not refused")
     testbase.assert_true("interactive" in str(raised), "unclear error: %s" % raised)
     testbase.assert_true(STDIN_SECRET not in str(raised), "the error shows the stdin")
-    testbase.assert_equal(chan.calls, [])
+    testbase.assert_equal(recorded_calls(chan), [])
     return
 
 
-def test_interactive_session_execute_never_drops_stdin() -> None:
-    session = make_session(interactive=True)
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_interactive_session_execute_never_drops_stdin(ssh_backend) -> None:
+    session = make_session(interactive=True, backend=ssh_backend)
     raised = False
     with create_module_patch(sshsession, "ssh_execute_command_in_channel") as ceic:
         ceic.configure(return_value=(0, "", ""))
@@ -431,31 +494,41 @@ def test_loopback_session_and_basis_session_run_cmd_with_stdin() -> None:
         run_cmd(..., stdin=...) on its exec channels.
     """
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        agent = SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
-        with agent.open_session() as session:
-            first = session.run_cmd("cat", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
-            with agent.open_session(basis_session=session) as derived:
-                second = derived.run_cmd("IFS= read -r line; echo \"got ${#line}\"", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
-            third = session.run_cmd("echo after", aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal(first, (0, STDIN_SECRET + "\n", ""))
-    testbase.assert_equal(second, (0, "got %d\n" % len(STDIN_SECRET), ""))
-    testbase.assert_equal(third, (0, "after\n", ""))
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            agent = SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            with agent.open_session() as session:
+                first = session.run_cmd("cat", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
+                with agent.open_session(basis_session=session) as derived:
+                    second = derived.run_cmd("IFS= read -r line; echo \"got ${#line}\"", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
+                third = session.run_cmd("echo after", aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal(first, (0, STDIN_SECRET + "\n", ""))
+        testbase.assert_equal(second, (0, "got %d\n" % len(STDIN_SECRET), ""))
+        testbase.assert_equal(third, (0, "after\n", ""))
+        return
+
+    run_on_each_backend(case)
     return
 
 
 def test_loopback_interactive_session_refuses_stdin_and_stays_usable() -> None:
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
-                             verify_host_keys=False, aspects=LOOPBACK_ASPECTS)
-        with session:
-            raised = False
-            try:
-                session.run_cmd("cat", stdin=STDIN_SECRET, aspects=LOOPBACK_ASPECTS)
-            except SemanticError:
-                raised = True
-            after = session.run_cmd("echo still-here", aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal(raised, True)
-    testbase.assert_equal(after, (0, "still-here", ""))
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
+                                 verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            with session:
+                raised = False
+                try:
+                    session.run_cmd("cat", stdin=STDIN_SECRET, aspects=LOOPBACK_ASPECTS)
+                except SemanticError:
+                    raised = True
+                after = session.run_cmd("echo still-here", aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal(raised, True)
+        testbase.assert_equal(after, (0, "still-here", ""))
+        return
+
+    run_on_each_backend(case)
     return

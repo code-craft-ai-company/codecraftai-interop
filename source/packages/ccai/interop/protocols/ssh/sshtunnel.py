@@ -18,7 +18,9 @@ import select
 import threading
 import urllib.parse
 
-import paramiko
+from ccai.interop.protocols.ssh.interfaces.isshchannel import ISshChannel
+from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
+from ccai.interop.protocols.ssh.interfaces.isshtransport import ISshTransport
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
@@ -26,6 +28,10 @@ logger = getEnhancedLogger()
 
 # How often the forwarding thread wakes up from accept() to check whether the tunnel is shutting down.
 ACCEPT_POLL_INTERVAL = 0.5
+
+# The names of the tunnel's threads (every thread is named, so a leak check or a thread dump shows its owner).
+TUNNEL_FORWARD_THREAD_NAME = "ccai-ssh-tunnel-forward"
+TUNNEL_CONNECTION_THREAD_NAME = "ccai-ssh-tunnel-connection"
 
 
 class SshTunnel:
@@ -36,13 +42,13 @@ class SshTunnel:
         Note: SshTunnel instances should only be created through SshAgent.open_tunnel() method.
     """
 
-    def __init__(self, ssh_client: paramiko.SSHClient, local_port: int, remote_host: str, remote_port: int, _internal_create: bool = False):
+    def __init__(self, ssh_client: ISshClient, local_port: int, remote_host: str, remote_port: int, _internal_create: bool = False):
         """
             Initialize an :class:`SshTunnel` instance with an existing SSH client and tunnel parameters.
             
             Note: This constructor should not be called directly. Use SshAgent.open_tunnel() instead.
 
-            :param ssh_client: An established paramiko SSHClient connection.
+            :param ssh_client: An established SSH client connection of either backend (:class:`ISshClient`).
             :param local_port: Local port to bind for forwarding. If 0, an available port will be chosen.
             :param remote_host: Remote host to forward to.
             :param remote_port: Remote port to forward to.
@@ -68,11 +74,11 @@ class SshTunnel:
         return
 
     @classmethod
-    def _create_internal(cls, ssh_client: paramiko.SSHClient, local_port: int, remote_host: str, remote_port: int) -> 'SshTunnel':
+    def _create_internal(cls, ssh_client: ISshClient, local_port: int, remote_host: str, remote_port: int) -> 'SshTunnel':
         """
             Internal method for creating SshTunnel instances. Only used by SshAgent.
 
-            :param ssh_client: An established paramiko SSHClient connection.
+            :param ssh_client: An established SSH client connection of either backend (:class:`ISshClient`).
             :param local_port: Local port to bind for forwarding. If 0, an available port will be chosen.
             :param remote_host: Remote host to forward to.
             :param remote_port: Remote port to forward to.
@@ -175,6 +181,7 @@ class SshTunnel:
         # Start the forwarding loop in a separate daemon thread
         self._forward_thread = threading.Thread(
             target=self._forward_loop,
+            name=TUNNEL_FORWARD_THREAD_NAME,
             daemon=True
         )
         self._forward_thread.start()
@@ -213,6 +220,7 @@ class SshTunnel:
                     conn_thread = threading.Thread(
                         target=self._handle_connection,
                         args=(conn, transport),
+                        name=TUNNEL_CONNECTION_THREAD_NAME,
                         daemon=True
                     )
                     
@@ -246,7 +254,7 @@ class SshTunnel:
                 # no caller to report a close failure to.
                 pass
 
-    def _handle_connection(self, conn: socket.socket, transport: paramiko.Transport):
+    def _handle_connection(self, conn: socket.socket, transport: ISshTransport):
         """
             Handle a single connection through the tunnel.
             
@@ -277,7 +285,7 @@ class SshTunnel:
                     # Best-effort cleanup; the forwarded connection is finished and the channel is being discarded.
                     pass
 
-    def _pump_channel(self, conn: socket.socket, chan: paramiko.Channel):
+    def _pump_channel(self, conn: socket.socket, chan: ISshChannel):
         """
             Forward data between a local socket connection and an SSH channel until one side closes.
         """

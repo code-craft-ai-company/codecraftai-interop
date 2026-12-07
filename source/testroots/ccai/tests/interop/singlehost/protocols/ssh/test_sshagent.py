@@ -4,8 +4,6 @@ import logging
 import os
 import tempfile
 
-import paramiko
-
 import ccai.testbase as testbase
 from ccai.credentials.sshcredential import SshCredential
 from ccai.errors.exceptions import ConfigurationError, SemanticError, SkipError
@@ -13,11 +11,18 @@ from ccai.interop.aspects import AspectsCmd
 from ccai.testbase.mocking import create_module_patch
 
 from ccai.interop.protocols.ssh import sshagent
+from ccai.interop.protocols.ssh.backends import paramikobackend
+from ccai.interop.protocols.ssh.exceptions import SshHostKeyError
 from ccai.interop.protocols.ssh.sshbase import SshBase
 from ccai.interop.protocols.ssh.sshconst import SshJumpParams
 from ccai.interop.protocols.ssh.sshsession import SshSession
 
 from ccai.testshared.fakes.loopback_sshd import LOOPBACK_SSHD_SUPPORTED, LoopbackSshServer
+from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, run_on_each_backend
+
+# Every test of this module that builds an SshAgent runs on both backends (W12 P2); the loopback tests drive each
+# client backend against the paramiko loopback server (test_embedded_sshd.py has the protocol-ssh server twins).
+# The signature tests inspect the classes, which are the same for both backends.
 
 
 class DummyCred:
@@ -58,9 +63,10 @@ class DummyAgent(sshagent.SshAgent):
         self.calls.append(("get_home_directory", aspects))
         return "/home/u"
 
-def test_open_session_passes_aspects():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_open_session_passes_aspects(ssh_backend):
     cred = DummyCred()
-    agent = DummyAgent("127.0.0.1", cred)
+    agent = DummyAgent("127.0.0.1", cred, backend=ssh_backend)
     aspects = AspectsCmd(connection_timeout=5)
 
     class DummySession:
@@ -74,9 +80,10 @@ def test_open_session_passes_aspects():
         testbase.assert_equal(DummySession.kwargs["aspects"], aspects)
     return
 
-def test_run_cmd_creates_and_closes_client():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_creates_and_closes_client(ssh_backend):
     cred = DummyCred()
-    agent = DummyAgent("127.0.0.1", cred)
+    agent = DummyAgent("127.0.0.1", cred, backend=ssh_backend)
     status, out, err = agent.run_cmd("cmd")
 
     testbase.assert_equal(agent.calls[0][0], "create_client")
@@ -87,9 +94,10 @@ def test_run_cmd_creates_and_closes_client():
     testbase.assert_equal(agent.created[0].closed, True)
     return
 
-def test_run_cmd_uses_provided_client():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_uses_provided_client(ssh_backend):
     cred = DummyCred()
-    agent = DummyAgent("127.0.0.1", cred)
+    agent = DummyAgent("127.0.0.1", cred, backend=ssh_backend)
     client = DummyClient()
     status, out, err = agent.run_cmd("cmd", ssh_client=client)
 
@@ -100,9 +108,10 @@ def test_run_cmd_uses_provided_client():
     testbase.assert_equal(err, "stderr")
     return
 
-def test_directory_exists_calls_underlying_and_closes():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_directory_exists_calls_underlying_and_closes(ssh_backend):
     cred = DummyCred()
-    agent = DummyAgent("127.0.0.1", cred)
+    agent = DummyAgent("127.0.0.1", cred, backend=ssh_backend)
     exists = agent.directory_exists("/tmp")
 
     testbase.assert_equal(agent.calls[0][0], "create_client")
@@ -111,9 +120,10 @@ def test_directory_exists_calls_underlying_and_closes():
     testbase.assert_equal(agent.created[0].closed, True)
     return
 
-def test_get_home_directory_forwards_aspects():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_get_home_directory_forwards_aspects(ssh_backend):
     cred = DummyCred()
-    agent = DummyAgent("127.0.0.1", cred)
+    agent = DummyAgent("127.0.0.1", cred, backend=ssh_backend)
     aspects = AspectsCmd()
     home = agent.get_home_directory(aspects=aspects)
 
@@ -146,13 +156,18 @@ def test_output_after_exit_status_is_not_dropped():
         MYT-038: output that arrives after the exit status (OpenSSH, stdout queued behind the window) is kept.
     """
     _require_loopback_sshd()
-    expected = "".join("%d\n" % i for i in range(1, 20001))
-    with LoopbackSshServer(exec_mode="status_first") as srv:
-        agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
-                                  aspects=LOOPBACK_ASPECTS)
-        status, stdout, _ = agent.run_cmd("seq 1 20000", aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal(status, 0)
-    testbase.assert_equal(len(stdout), len(expected), "stdout truncated: got %d of %d bytes" % (len(stdout), len(expected)))
+
+    def case(ssh_backend):
+        expected = "".join("%d\n" % i for i in range(1, 20001))
+        with LoopbackSshServer(exec_mode="status_first") as srv:
+            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
+                                      aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            status, stdout, _ = agent.run_cmd("seq 1 20000", aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal(status, 0)
+        testbase.assert_equal(len(stdout), len(expected), "stdout truncated: got %d of %d bytes" % (len(stdout), len(expected)))
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -178,21 +193,28 @@ def test_agent_rejects_an_unknown_host_key_by_default():
         MYT-215 (D2): an unknown host key is rejected unless the caller opts out.
     """
     _require_loopback_sshd()
-    with tempfile.TemporaryDirectory() as tdir:
-        empty_known_hosts = os.path.join(tdir, "known_hosts")
-        with open(empty_known_hosts, "w") as khfile:
-            khfile.write("")
-        with LoopbackSshServer() as srv:
-            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, known_hosts_path=empty_known_hosts,
-                                      aspects=LOOPBACK_ASPECTS)
-            accepted = True
-            try:
-                agent.run_cmd("true", aspects=LOOPBACK_ASPECTS)
-            except paramiko.SSHException:
-                accepted = False
-            authenticated = list(srv.authenticated_users)
-    testbase.assert_true(not accepted, "an unknown loopback host key was accepted by default")
-    testbase.assert_equal(authenticated, [], "credentials were sent to a host with an unknown key")
+
+    def case(ssh_backend):
+        with tempfile.TemporaryDirectory() as tdir:
+            empty_known_hosts = os.path.join(tdir, "known_hosts")
+            with open(empty_known_hosts, "w") as khfile:
+                khfile.write("")
+            with LoopbackSshServer() as srv:
+                agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, known_hosts_path=empty_known_hosts,
+                                          aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+                # paramiko raises its SSHException (as before W12 P2); the native backend raises SshHostKeyError.
+                rejection = paramikobackend.paramiko.SSHException if ssh_backend == "paramiko" else SshHostKeyError
+                accepted = True
+                try:
+                    agent.run_cmd("true", aspects=LOOPBACK_ASPECTS)
+                except rejection:
+                    accepted = False
+                authenticated = list(srv.authenticated_users)
+        testbase.assert_true(not accepted, "an unknown loopback host key was accepted by default")
+        testbase.assert_equal(authenticated, [], "credentials were sent to a host with an unknown key")
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -201,25 +223,31 @@ def test_agent_accepts_a_host_key_from_known_hosts_path():
         MYT-215: a host key listed in known_hosts_path is accepted with verification on.
     """
     _require_loopback_sshd()
-    with tempfile.TemporaryDirectory() as tdir:
-        known_hosts = os.path.join(tdir, "known_hosts")
-        with LoopbackSshServer() as srv:
-            with open(known_hosts, "w") as khfile:
-                khfile.write(srv.known_hosts_line())
-            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, known_hosts_path=known_hosts,
-                                      aspects=LOOPBACK_ASPECTS)
-            result = agent.run_cmd("echo known", aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal(result, (0, "known\n", ""))
+
+    def case(ssh_backend):
+        with tempfile.TemporaryDirectory() as tdir:
+            known_hosts = os.path.join(tdir, "known_hosts")
+            with LoopbackSshServer() as srv:
+                with open(known_hosts, "w") as khfile:
+                    khfile.write(srv.known_hosts_line())
+                agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, known_hosts_path=known_hosts,
+                                          aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+                result = agent.run_cmd("echo known", aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal(result, (0, "known\n", ""))
+        return
+
+    run_on_each_backend(case)
     return
 
 
-def test_missing_known_hosts_path_is_a_configuration_error():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_missing_known_hosts_path_is_a_configuration_error(ssh_backend):
     """
         MYT-215: a known_hosts_path that does not exist is rejected when the agent is created.
     """
     raised = False
     try:
-        sshagent.SshAgent("127.0.0.1", _loopback_cred(), known_hosts_path="/nonexistent/ccai/known_hosts")
+        sshagent.SshAgent("127.0.0.1", _loopback_cred(), known_hosts_path="/nonexistent/ccai/known_hosts", backend=ssh_backend)
     except ConfigurationError:
         raised = True
     testbase.assert_true(raised, "a missing known_hosts_path was accepted")
@@ -231,14 +259,19 @@ def test_jump_params_object_is_usable():
         MYT-342: an SshJumpParams jump host tunnels the connection through a direct-tcpip channel.
     """
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        jump = SshJumpParams(host="127.0.0.1", credential=_loopback_cred(), port=srv.port)
-        agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, jump=jump, verify_host_keys=False,
-                                  aspects=LOOPBACK_ASPECTS)
-        result = agent.run_cmd("echo via-jump", aspects=LOOPBACK_ASPECTS)
-        forwarded = list(srv.forwarded)
-    testbase.assert_equal(result, (0, "via-jump\n", ""))
-    testbase.assert_equal(forwarded, [("127.0.0.1", srv.port)])
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            jump = SshJumpParams(host="127.0.0.1", credential=_loopback_cred(), port=srv.port)
+            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, jump=jump, verify_host_keys=False,
+                                      aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            result = agent.run_cmd("echo via-jump", aspects=LOOPBACK_ASPECTS)
+            forwarded = list(srv.forwarded)
+        testbase.assert_equal(result, (0, "via-jump\n", ""))
+        testbase.assert_equal(forwarded, [("127.0.0.1", srv.port)])
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -248,15 +281,20 @@ def test_non_utf8_command_output_does_not_raise():
         with the handler selected by aspects.decode_errors.
     """
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
-                                  aspects=LOOPBACK_ASPECTS)
-        status, stdout, _ = agent.run_cmd("printf 'ok\\377\\376'", aspects=LOOPBACK_ASPECTS)
-        replace_aspects = AspectsCmd(inactivity_timeout=30, completion_timeout=60, decode_errors="replace")
-        _, replaced, _ = agent.run_cmd("printf 'ok\\377\\376'", aspects=replace_aspects)
-    testbase.assert_equal(status, 0)
-    testbase.assert_equal(stdout.encode("utf-8", "surrogateescape"), b"ok\xff\xfe")
-    testbase.assert_equal(replaced, "ok��")
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
+                                      aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            status, stdout, _ = agent.run_cmd("printf 'ok\\377\\376'", aspects=LOOPBACK_ASPECTS)
+            replace_aspects = AspectsCmd(inactivity_timeout=30, completion_timeout=60, decode_errors="replace")
+            _, replaced, _ = agent.run_cmd("printf 'ok\\377\\376'", aspects=replace_aspects)
+        testbase.assert_equal(status, 0)
+        testbase.assert_equal(stdout.encode("utf-8", "surrogateescape"), b"ok\xff\xfe")
+        testbase.assert_equal(replaced, "ok��")
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -297,8 +335,9 @@ def test_run_cmd_stdin_is_keyword_only_on_every_layer():
     return
 
 
-def test_run_cmd_passes_stdin_to_the_shared_layer():
-    agent = StdinRecordingAgent("127.0.0.1", DummyCred())
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_passes_stdin_to_the_shared_layer(ssh_backend):
+    agent = StdinRecordingAgent("127.0.0.1", DummyCred(), backend=ssh_backend)
     agent.run_cmd("sudo -S -p '' -v", stdin=STDIN_SECRET + "\n")
     agent.run_cmd("true")
     testbase.assert_equal(agent.calls, [("sudo -S -p '' -v", STDIN_SECRET + "\n"), ("true", None)])
@@ -306,8 +345,9 @@ def test_run_cmd_passes_stdin_to_the_shared_layer():
     return
 
 
-def test_run_cmd_refuses_stdin_with_the_agent_pty_before_connecting():
-    agent = StdinRecordingAgent("127.0.0.1", DummyCred(), pty_params={"term": "vt100"})
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_refuses_stdin_with_the_agent_pty_before_connecting(ssh_backend):
+    agent = StdinRecordingAgent("127.0.0.1", DummyCred(), pty_params={"term": "vt100"}, backend=ssh_backend)
     raised = None
     try:
         agent.run_cmd("sudo -S -v", stdin=STDIN_SECRET)
@@ -320,8 +360,9 @@ def test_run_cmd_refuses_stdin_with_the_agent_pty_before_connecting():
     return
 
 
-def test_run_cmd_refuses_stdin_with_a_call_pty_before_connecting():
-    agent = StdinRecordingAgent("127.0.0.1", DummyCred())
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_run_cmd_refuses_stdin_with_a_call_pty_before_connecting(ssh_backend):
+    agent = StdinRecordingAgent("127.0.0.1", DummyCred(), backend=ssh_backend)
     raised = False
     try:
         agent.run_cmd("sudo -S -v", pty_params={"term": "vt100"}, stdin=STDIN_SECRET)
@@ -337,13 +378,18 @@ def test_loopback_run_cmd_stdin_reaches_the_command_and_ends_with_eof():
         The stdin is written to the exec channel and then closed: 'cat' returns it unchanged and exits.
     """
     _require_loopback_sshd()
-    with LoopbackSshServer() as srv:
-        agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
-                                  aspects=LOOPBACK_ASPECTS)
-        status, stdout, stderr = agent.run_cmd("cat", stdin=STDIN_SECRET + "\nsecond line\n", aspects=LOOPBACK_ASPECTS)
-        status_empty, stdout_empty, _ = agent.run_cmd("cat; echo done", stdin="", aspects=LOOPBACK_ASPECTS)
-    testbase.assert_equal((status, stdout, stderr), (0, STDIN_SECRET + "\nsecond line\n", ""))
-    testbase.assert_equal((status_empty, stdout_empty), (0, "done\n"))
+
+    def case(ssh_backend):
+        with LoopbackSshServer() as srv:
+            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
+                                      aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+            status, stdout, stderr = agent.run_cmd("cat", stdin=STDIN_SECRET + "\nsecond line\n", aspects=LOOPBACK_ASPECTS)
+            status_empty, stdout_empty, _ = agent.run_cmd("cat; echo done", stdin="", aspects=LOOPBACK_ASPECTS)
+        testbase.assert_equal((status, stdout, stderr), (0, STDIN_SECRET + "\nsecond line\n", ""))
+        testbase.assert_equal((status_empty, stdout_empty), (0, "done\n"))
+        return
+
+    run_on_each_backend(case)
     return
 
 
@@ -353,33 +399,38 @@ def test_loopback_run_cmd_stdin_is_off_the_command_line_and_not_logged():
         and is not in any log line.
     """
     _require_loopback_sshd()
-    command = 'IFS= read -r pw; if [ "$pw" = "$(printf %s "$EXPECTED_B64" | base64 -d)" ]; then echo match; else echo differ; fi'
-    expected_b64 = base64.b64encode(STDIN_SECRET.encode("utf-8")).decode("ascii")
-    command = "EXPECTED_B64=%s; %s" % (expected_b64, command)
 
-    records = []
+    def case(ssh_backend):
+        command = 'IFS= read -r pw; if [ "$pw" = "$(printf %s "$EXPECTED_B64" | base64 -d)" ]; then echo match; else echo differ; fi'
+        expected_b64 = base64.b64encode(STDIN_SECRET.encode("utf-8")).decode("ascii")
+        command = "EXPECTED_B64=%s; %s" % (expected_b64, command)
 
-    class Capture(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
+        records = []
 
-    handler = Capture(logging.DEBUG)
-    root_logger = logging.getLogger()
-    previous_level = root_logger.level
-    root_logger.addHandler(handler)
-    root_logger.setLevel(logging.DEBUG)
-    try:
-        with LoopbackSshServer() as srv:
-            agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
-                                      aspects=LOOPBACK_ASPECTS)
-            result = agent.run_cmd(command, stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
-    finally:
-        root_logger.removeHandler(handler)
-        root_logger.setLevel(previous_level)
+        class Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
 
-    testbase.assert_equal(result, (0, "match\n", ""))
-    testbase.assert_true(STDIN_SECRET not in command, "test setup: the secret is on the command line")
-    testbase.assert_true(any("match" in msg for msg in records), "the command result was not logged: %r" % records)
-    leaked = [msg for msg in records if STDIN_SECRET in msg]
-    testbase.assert_equal(leaked, [], "log lines show the stdin")
+        handler = Capture(logging.DEBUG)
+        root_logger = logging.getLogger()
+        previous_level = root_logger.level
+        root_logger.addHandler(handler)
+        root_logger.setLevel(logging.DEBUG)
+        try:
+            with LoopbackSshServer() as srv:
+                agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
+                                          aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
+                result = agent.run_cmd(command, stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
+        finally:
+            root_logger.removeHandler(handler)
+            root_logger.setLevel(previous_level)
+
+        testbase.assert_equal(result, (0, "match\n", ""))
+        testbase.assert_true(STDIN_SECRET not in command, "test setup: the secret is on the command line")
+        testbase.assert_true(any("match" in msg for msg in records), "the command result was not logged: %r" % records)
+        leaked = [msg for msg in records if STDIN_SECRET in msg]
+        testbase.assert_equal(leaked, [], "log lines show the stdin")
+        return
+
+    run_on_each_backend(case)
     return

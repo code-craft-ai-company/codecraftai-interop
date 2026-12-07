@@ -17,6 +17,10 @@ from ccai.interfaces.addressplane import AddressPlane, DeviceAddressSetSnapshot
 from ccai.interop.protocols.ssh import sshbase
 from ccai.interop.protocols.ssh.exceptions import SSHAddressPlaneUnavailableError
 from ccai.testbase.mocking import create_module_patch
+from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS
+
+# The connect() tests run with each backend passed through connect(backend=...) (W12 P2); the backward
+# compatibility test keeps the call shape without the keyword.
 
 
 class DummySsh(sshbase.SshBase):
@@ -41,74 +45,82 @@ def _cred():
     return rtnval
 
 
-def test_connect_with_literal_host_ignores_plane():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_with_literal_host_ignores_plane(ssh_backend):
     cred = _cred()
-    ssh = DummySsh.connect(host="localhost", primary_credential=cred)
+    ssh = DummySsh.connect(backend=ssh_backend, host="localhost", primary_credential=cred)
     testbase.assert_equal(ssh.host, "localhost")
+    testbase.assert_equal(ssh.backend, ssh_backend)
     return
 
 
-def test_connect_with_host_and_device_raises_semantic():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_with_host_and_device_raises_semantic(ssh_backend):
     cred = _cred()
     snap = DeviceAddressSetSnapshot(public_address="1.2.3.4")
     device = DummyDevice(name="dev-a", address_set=snap)
     raised = False
     try:
-        DummySsh.connect(host="localhost", device=device, primary_credential=cred)
+        DummySsh.connect(backend=ssh_backend, host="localhost", device=device, primary_credential=cred)
     except SemanticError:
         raised = True
     testbase.assert_equal(raised, True)
     return
 
 
-def test_connect_without_host_or_device_raises_semantic():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_without_host_or_device_raises_semantic(ssh_backend):
     cred = _cred()
     raised = False
     try:
-        DummySsh.connect(primary_credential=cred)
+        DummySsh.connect(backend=ssh_backend, primary_credential=cred)
     except SemanticError:
         raised = True
     testbase.assert_equal(raised, True)
     return
 
 
-def test_connect_default_plane_uses_public_address():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_default_plane_uses_public_address(ssh_backend):
     cred = _cred()
     snap = DeviceAddressSetSnapshot(public_address="127.0.0.1", private_address="10.0.0.1")
     device = DummyDevice(name="dev-a", address_set=snap)
-    ssh = DummySsh.connect(device=device, primary_credential=cred)
+    ssh = DummySsh.connect(backend=ssh_backend, device=device, primary_credential=cred)
     testbase.assert_equal(ssh.host, "127.0.0.1")
     return
 
 
-def test_connect_overlay_plane_uses_overlay_address():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_overlay_plane_uses_overlay_address(ssh_backend):
     cred = _cred()
     # Use 127.0.0.1 for the overlay value since SshBase.__init__ calls socket.gethostbyname.
     snap = DeviceAddressSetSnapshot(public_address="1.1.1.1", overlay_address="127.0.0.1")
     device = DummyDevice(name="dev-a", address_set=snap)
-    ssh = DummySsh.connect(device=device, primary_credential=cred, address_plane=AddressPlane.OVERLAY)
+    ssh = DummySsh.connect(backend=ssh_backend, device=device, primary_credential=cred, address_plane=AddressPlane.OVERLAY)
     testbase.assert_equal(ssh.host, "127.0.0.1")
     return
 
 
-def test_connect_falls_through_to_first_available():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_falls_through_to_first_available(ssh_backend):
     cred = _cred()
     snap = DeviceAddressSetSnapshot(private_address="127.0.0.1")
     device = DummyDevice(name="dev-a", address_set=snap)
-    ssh = DummySsh.connect(device=device, primary_credential=cred,
+    ssh = DummySsh.connect(backend=ssh_backend, device=device, primary_credential=cred,
                            address_plane=AddressPlane.PUBLIC,
                            fallback_planes=[AddressPlane.PRIVATE, AddressPlane.OVERLAY])
     testbase.assert_equal(ssh.host, "127.0.0.1")
     return
 
 
-def test_connect_no_plane_available_raises():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_no_plane_available_raises(ssh_backend):
     cred = _cred()
     snap = DeviceAddressSetSnapshot()
     device = DummyDevice(name="dev-empty", address_set=snap)
     raised = False
     try:
-        DummySsh.connect(device=device, primary_credential=cred,
+        DummySsh.connect(backend=ssh_backend, device=device, primary_credential=cred,
                          address_plane=AddressPlane.PUBLIC,
                          fallback_planes=[AddressPlane.PRIVATE, AddressPlane.OVERLAY])
     except SSHAddressPlaneUnavailableError as err:
@@ -119,23 +131,25 @@ def test_connect_no_plane_available_raises():
     return
 
 
-def test_connect_without_primary_credential_raises_semantic():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_without_primary_credential_raises_semantic(ssh_backend):
     raised = False
     try:
-        DummySsh.connect(host="localhost")
+        DummySsh.connect(backend=ssh_backend, host="localhost")
     except SemanticError:
         raised = True
     testbase.assert_equal(raised, True)
     return
 
 
-def test_connect_logs_plane_choice_and_skips():
+@testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
+def test_connect_logs_plane_choice_and_skips(ssh_backend):
     cred = _cred()
     snap = DeviceAddressSetSnapshot(private_address="127.0.0.1")
     device = DummyDevice(name="dev-logged", address_set=snap)
 
     with create_module_patch(sshbase, "logger", recursive=True) as mock_logger:
-        DummySsh.connect(device=device, primary_credential=cred,
+        DummySsh.connect(backend=ssh_backend, device=device, primary_credential=cred,
                          address_plane=AddressPlane.PUBLIC,
                          fallback_planes=[AddressPlane.PRIVATE])
 

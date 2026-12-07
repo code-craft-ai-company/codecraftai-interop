@@ -22,10 +22,6 @@ import threading
 import time
 
 from datetime import datetime, timedelta
-from io import StringIO
-
-import paramiko
-
 from ccai.waiting.waitmodel import TimeoutContext
 
 from ccai.errors.exceptions import ConfigurationError, AbstractMethodError, SemanticError
@@ -38,7 +34,15 @@ from ccai.interop.interfaces.isystemcontext import ISystemContext
 from ccai.xmodules.xformatting import indent_lines
 from ccai.xmodules.xlogging.monitoredscope import MonitoredScope
 
+from ccai.interop.protocols.ssh.interfaces.isshchannel import ISshChannel
+from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
 from ccai.interop.protocols.ssh.planeresolver import resolve_dial_target, skipped_planes
+from ccai.interop.protocols.ssh.sshbackend import (
+    SSH_BACKEND_PARAMIKO,
+    get_ssh_backend,
+    resolve_ssh_backend_name,
+    ssh_backend_for
+)
 
 from ccai.interop.protocols.ssh.sshconst import (
     SshJumpParams,
@@ -64,36 +68,18 @@ from ccai.interop.protocols.ssh.sshhelpers import (
 logger = getEnhancedLogger()
 
 
-class SshJumpedClient(paramiko.SSHClient):
+def __getattr__(name: str):
     """
-        A :class:`paramiko.SSHClient` whose connection is tunneled through a 'direct-tcpip' channel of
-        a second client connected to a jump host.  Closing it also closes the jump host client.
+        Module attributes that are loaded on first use: ``SshJumpedClient``, the paramiko backend's jumped client,
+        which was defined here before W12 P2.  It is looked up lazily so importing this module does not import
+        paramiko.
     """
-
-    def __init__(self, jump_client: paramiko.SSHClient):
-        """
-            :param jump_client: The client connected to the jump host that carries this connection.
-        """
-        super().__init__()
-        self._jump_client = jump_client
-        return
-
-    @property
-    def jump_client(self) -> paramiko.SSHClient:
-        """
-            The client connected to the jump host.
-        """
-        return self._jump_client
-
-    def close(self):
-        """
-            Closes the connection to the target host and then the connection to the jump host.
-        """
-        try:
-            super().close()
-        finally:
-            self._jump_client.close()
-        return
+    if name == "SshJumpedClient":
+        paramiko_backend = get_ssh_backend(SSH_BACKEND_PARAMIKO)
+        backend_module = __import__(type(paramiko_backend).__module__, fromlist=["SshJumpedClient"])
+        rtnval = backend_module.SshJumpedClient
+        return rtnval
+    raise AttributeError("module {!r} has no attribute {!r}".format(__name__, name))
 
 
 class SshBase(ISystemContext):
@@ -114,7 +100,7 @@ class SshBase(ISystemContext):
                  port: int = 22, jump: Union[str, SshJumpParams, None] = None, pty_params: Optional[dict] = None,
                  called_id: Optional[str]=None, look_for_keys: bool = False,
                  verify_host_keys: bool = True, known_hosts_path: Optional[str] = None,
-                 aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
+                 aspects: AspectsCmd = DEFAULT_CMD_ASPECTS, *, backend: Optional[str] = None):
         """
             Initialize the base SSH helper class.
 
@@ -135,6 +121,13 @@ class SshBase(ISystemContext):
             :param known_hosts_path: Optional known_hosts file to load in addition to the system
                                      known_hosts when ``verify_host_keys`` is ``True``.
             :param aspects: Default command aspects for operations.
+            :param backend: The SSH library to use: ``"paramiko"`` or ``"native"`` (codecraftai-protocol-ssh).
+                            When ``None`` the primary credential's ``ssh_backend`` attribute (if it has one and it
+                            is not ``None``) decides, else the environment variable ``CCAI_SSH_BACKEND``, else
+                            ``"paramiko"``.  The jump host and the ``users`` credentials use the same backend.
+                            See :mod:`ccai.interop.protocols.ssh.sshbackend`.
+
+            :raises ConfigurationError: When the backend is not one of the allowed names or its package is missing.
         """
         self._host = host
 
@@ -177,6 +170,10 @@ class SshBase(ISystemContext):
                 raise ConfigurationError(errmsg) from None
         self._aspects = aspects
 
+        self._backend_name, backend_source = resolve_ssh_backend_name(backend, primary_credential)
+        self._backend = get_ssh_backend(self._backend_name)
+        logger.debug("SSH %s uses the '%s' SSH backend (from %s).", host, self._backend_name, backend_source)
+
         self._ipaddr = socket.gethostbyname(self._host)
 
         self._user_lookup_table = {}
@@ -192,6 +189,13 @@ class SshBase(ISystemContext):
             The logging, iteration and other aspects that have been assigned to be used with interacting with the remote SSH service.
         """
         return self._aspects
+
+    @property
+    def backend(self) -> str:
+        """
+            The name of the SSH backend this object uses: ``"paramiko"`` or ``"native"``.
+        """
+        return self._backend_name
 
     @property
     def host(self) -> str:
@@ -224,7 +228,7 @@ class SshBase(ISystemContext):
     @property
     def look_for_keys(self):
         """
-            A value indicating if paramiko should search for keys.
+            A value indicating if the SSH library should search for the user's default private key files.
         """
         return self._look_for_keys
 
@@ -365,7 +369,8 @@ class SshBase(ISystemContext):
                 look_for_keys: bool = False,
                 verify_host_keys: bool = True,
                 known_hosts_path: Optional[str] = None,
-                aspects: AspectsCmd = DEFAULT_CMD_ASPECTS) -> "SshBase":
+                aspects: AspectsCmd = DEFAULT_CMD_ASPECTS,
+                backend: Optional[str] = None) -> "SshBase":
         """
             Construct an SSH context after resolving the dial target.
 
@@ -400,6 +405,9 @@ class SshBase(ISystemContext):
             :param verify_host_keys: Reject unknown host keys (default); ``False`` auto-accepts them.
             :param known_hosts_path: Optional known_hosts file to load in addition to the system one.
             :param aspects: Command aspects for operations.
+            :param backend: The SSH backend, ``"paramiko"`` or ``"native"``; ``None`` resolves it from the
+                credential, ``CCAI_SSH_BACKEND`` or the default (see :meth:`__init__`).  It is passed to the
+                constructor only when given, so subclasses without the parameter keep working.
 
             :returns: A constructed ``cls`` instance bound to the
                 resolved host string.
@@ -459,10 +467,14 @@ class SshBase(ISystemContext):
             logger.info("SshBase.connect: device='%s' preferred_plane=%s plane_used=%s dial_target=%s",
                         device_name, address_plane.name, plane_used_label, resolved_host)
 
+        backend_kwargs = {}
+        if backend is not None:
+            backend_kwargs["backend"] = backend
+
         instance = cls(resolved_host, primary_credential, users=users, port=port, jump=jump,
                        pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,
                        verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path,
-                       aspects=aspects)
+                       aspects=aspects, **backend_kwargs)
         return instance
 
     @staticmethod
@@ -524,14 +536,17 @@ class SshBase(ISystemContext):
 
         return name_value
 
-    def _create_client(self, session_user: Optional[str] = None) -> paramiko.SSHClient:
+    def _create_client(self, session_user: Optional[str] = None) -> ISshClient:
         """
             Create an SSHClient to use for running commands and performing FTP operations.
 
             :param session_user: The user role and associated credentials to use when creating the SSHClient.
 
-            :returns: An SSHClient object connected to the remote machine under the default or specified user credential.
+            :returns: An SSHClient object connected to the remote machine under the default or specified user credential:
+                      a ``paramiko.SSHClient`` on the ``paramiko`` backend, a :class:`NativeSshClient` on the
+                      ``native`` backend.
         """
+        backend = self._backend
         cl_username = self._username
         cl_password = self._password
         cl_keyfile = self._keyfile
@@ -587,26 +602,29 @@ class SshBase(ISystemContext):
                     # a 'direct-tcpip' channel; the returned client owns the jump client.
                     jump_client = self._create_jump_client(self._jump)
                     try:
-                        jump_channel = jump_client.get_transport().open_channel(
-                            "direct-tcpip", (self._host, self._port), ("127.0.0.1", 0))
+                        jump_channel = backend.open_direct_tcpip(jump_client, (self._host, self._port),
+                                                                 ("127.0.0.1", 0), aspects=self._aspects)
                     except BaseException:
                         jump_client.close()
                         raise
-                    ssh_client = SshJumpedClient(jump_client)
+                    ssh_client = backend.create_jumped_client(jump_client)
                     self._apply_host_key_policy(ssh_client)
-                    ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                                    pkey=pkey, allow_agent=cl_allow_agent, sock=jump_channel, look_for_keys=self._look_for_keys)
+                    backend.connect(ssh_client, self._ipaddr, port=self._port, username=cl_username,
+                                    password=cl_password, pkey=pkey, allow_agent=cl_allow_agent, sock=jump_channel,
+                                    look_for_keys=self._look_for_keys, aspects=self._aspects)
                 elif self._jump is not None:
-                    ssh_client = paramiko.SSHClient()
+                    ssh_client = backend.create_client()
                     self._apply_host_key_policy(ssh_client)
-                    proxy = paramiko.ProxyCommand(self._jump)
-                    ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                                    pkey=pkey, allow_agent=cl_allow_agent, sock = proxy, look_for_keys=self._look_for_keys)
+                    proxy = backend.create_proxy_command(self._jump)
+                    backend.connect(ssh_client, self._ipaddr, port=self._port, username=cl_username,
+                                    password=cl_password, pkey=pkey, allow_agent=cl_allow_agent, sock=proxy,
+                                    look_for_keys=self._look_for_keys, aspects=self._aspects)
                 else:
-                    ssh_client = paramiko.SSHClient()
+                    ssh_client = backend.create_client()
                     self._apply_host_key_policy(ssh_client)
-                    ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                                    pkey=pkey, allow_agent=cl_allow_agent, look_for_keys=self._look_for_keys)
+                    backend.connect(ssh_client, self._ipaddr, port=self._port, username=cl_username,
+                                    password=cl_password, pkey=pkey, allow_agent=cl_allow_agent,
+                                    look_for_keys=self._look_for_keys, aspects=self._aspects)
                 
                 break
 
@@ -640,25 +658,18 @@ class SshBase(ISystemContext):
 
         return ssh_client
 
-    def _apply_host_key_policy(self, ssh_client: paramiko.SSHClient):
+    def _apply_host_key_policy(self, ssh_client: ISshClient):
         """
-            Applies the host key verification settings of this object to an SSHClient.
+            Applies the host key verification settings of this object to an SSHClient: with ``verify_host_keys``
+            the system known_hosts file (and ``known_hosts_path``) is loaded and unknown keys are rejected,
+            otherwise unknown keys are accepted (see :meth:`SshBackend.apply_host_key_policy`).
 
-            :param ssh_client: The :class:`paramiko.SSHClient` to configure before it connects.
+            :param ssh_client: The client of this object's backend to configure before it connects.
         """
-        if self._verify_host_keys:
-            # Verify against the known_hosts files and reject unknown keys.
-            ssh_client.load_system_host_keys()
-            if self._known_hosts_path is not None:
-                ssh_client.load_host_keys(self._known_hosts_path)
-            ssh_client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        else:
-            # Explicit opt-out: auto-accept unknown host keys (convenient for ephemeral
-            # lab devices; does NOT protect against MITM).
-            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self._backend.apply_host_key_policy(ssh_client, self._verify_host_keys, self._known_hosts_path)
         return
 
-    def _create_jump_client(self, jump: SshJumpParams) -> paramiko.SSHClient:
+    def _create_jump_client(self, jump: SshJumpParams) -> ISshClient:
         """
             Creates an SSHClient connected to the jump host described by ``jump``.
 
@@ -679,18 +690,19 @@ class SshBase(ISystemContext):
         elif jump_keyraw is not None:
             pkey = self._load_key(jump_keyraw, jump_keypasswd)
 
-        jump_client = paramiko.SSHClient()
+        jump_client = self._backend.create_client()
         self._apply_host_key_policy(jump_client)
         try:
-            jump_client.connect(jump.host, port=jump.port, username=jump_cred.username, password=jump_cred.password,
-                                pkey=pkey, allow_agent=jump_allow_agent, look_for_keys=self._look_for_keys)
+            self._backend.connect(jump_client, jump.host, port=jump.port, username=jump_cred.username,
+                                  password=jump_cred.password, pkey=pkey, allow_agent=jump_allow_agent,
+                                  look_for_keys=self._look_for_keys, aspects=self._aspects)
         except BaseException:
             jump_client.close()
             raise
 
         return jump_client
 
-    def _directory(self, ssh_client: paramiko.SSHClient, root_dir: str) -> dict:
+    def _directory(self, ssh_client: ISshClient, root_dir: str) -> dict:
         """
             Private method that creates a directory listing for the folder.
 
@@ -702,9 +714,7 @@ class SshBase(ISystemContext):
         dir_info = {}
 
         if not self._primitive:
-            transport = ssh_client.get_transport()
-    
-            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp = ssh_backend_for(ssh_client).open_sftp(ssh_client)
             try:
                 dir_info = sftp_list_directory(sftp, root_dir, self.lookup_user_by_uid, self.lookup_group_by_gid)
             finally:
@@ -715,7 +725,7 @@ class SshBase(ISystemContext):
 
         return dir_info
 
-    def _directory_exists(self, ssh_client: paramiko.SSHClient, remotedir: str) -> bool:
+    def _directory_exists(self, ssh_client: ISshClient, remotedir: str) -> bool:
         """
             Private helper method used to check if the remote directory exists.
         """
@@ -723,9 +733,7 @@ class SshBase(ISystemContext):
 
         if not self._primitive:
 
-            transport = ssh_client.get_transport()
-        
-            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp = ssh_backend_for(ssh_client).open_sftp(ssh_client)
             try:
                 fsresult = sftp.stat(remotedir)
                 if stat.S_ISDIR(fsresult.st_mode):
@@ -740,7 +748,7 @@ class SshBase(ISystemContext):
 
         return exists
 
-    def _directory_tree(self, ssh_client: paramiko.SSHClient, root_dir: str, depth: int = 1) -> dict:
+    def _directory_tree(self, ssh_client: ISshClient, root_dir: str, depth: int = 1) -> dict:
         """
             Private method that creates a directory tree for the folder.
 
@@ -753,9 +761,7 @@ class SshBase(ISystemContext):
         dir_info = {}
 
         if not self._primitive:
-            transport = ssh_client.get_transport()
-
-            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp = ssh_backend_for(ssh_client).open_sftp(ssh_client)
             try:
                 dir_info = sftp_list_tree(sftp, root_dir, self.lookup_user_by_uid, self.lookup_group_by_gid, max_depth=depth)
             finally:
@@ -829,16 +835,16 @@ class SshBase(ISystemContext):
         stderr = redecode_output(stderr, decode_errors)
         return stdout, stderr
 
-    def _run_cmd(self, ssh_runner: Union[paramiko.SSHClient, paramiko.Channel], command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
+    def _run_cmd(self, ssh_runner: Union[ISshClient, ISshChannel], command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
                  *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Private method that handles the running commands in a generic way so the logic and run pattern code can be shared between agent and session objects.
 
-            :param ssh_runner: A :class:`paramiko.SSHClient` or :class:`paramiko.Channel` object that can be used to run a command on a remote machine.
+            :param ssh_runner: A connected client (:class:`ISshClient`) or an interactive channel (:class:`ISshChannel`) of either backend that can be used to run a command on a remote machine.
             :param command: The command that is to be run.
             :param exp_status: The status code or a sequence of possible status codes that are expected to be returned from running the command.
             :param user: The role name of the user account to utilize when looking up the credentials used to connect to the remote host.
-            :param pty_params: A dictionary of parameters that are passed to paramiko to get a pty when running commands.
+            :param pty_params: A dictionary of parameters that are passed to the channel's get_pty() when running commands.
             :param aspects: The run aspects to use when running the command.
             :param stdin: Optional text written to the standard input of the command, then end-of-file.  It is written
                           again on every attempt of a repeating action pattern and is never logged.
@@ -980,16 +986,14 @@ class SshBase(ISystemContext):
 
         return status, stdout, stderr
 
-    def _file_exists(self, ssh_client: paramiko.SSHClient, remotepath: str) -> bool:
+    def _file_exists(self, ssh_client: ISshClient, remotepath: str) -> bool:
         """
             Private helper method used to check if the remote file exists.
         """
         exists = False
 
         if not self._primitive:
-            transport = ssh_client.get_transport()
-
-            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp = ssh_backend_for(ssh_client).open_sftp(ssh_client)
             try:
                 fsresult = sftp.stat(remotepath)
                 if stat.S_ISREG(fsresult.st_mode):
@@ -1003,14 +1007,12 @@ class SshBase(ISystemContext):
 
         return exists
 
-    def _file_pull(self, ssh_client: paramiko.SSHClient, remotepath: str, localpath: str):
+    def _file_pull(self, ssh_client: ISshClient, remotepath: str, localpath: str):
         """
             Private helper method used to pull a remote file to a local file path.
         """
         if not self._primitive:
-            transport = ssh_client.get_transport()
-            
-            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp = ssh_backend_for(ssh_client).open_sftp(ssh_client)
             try:
                 sftp.get(remotepath, localpath)
             finally:
@@ -1021,14 +1023,12 @@ class SshBase(ISystemContext):
 
         return
 
-    def _file_push(self, ssh_client: paramiko.SSHClient, localpath: str, remotepath: str):
+    def _file_push(self, ssh_client: ISshClient, localpath: str, remotepath: str):
         """
             Private helper method used to push a local file to a remote file path.
         """
         if not self._primitive:
-            transport = ssh_client.get_transport()
-            
-            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp = ssh_backend_for(ssh_client).open_sftp(ssh_client)
             try:
                 sftp.put(localpath, remotepath)
             finally:
@@ -1041,78 +1041,42 @@ class SshBase(ISystemContext):
 
     def _get_supported_key_types(self) -> list[Tuple[str, type]]:
         """
-            Build a list of supported Paramiko key types in preference order.
+            Build a list of the private key types this object's backend loads, in preference order.
 
             :returns: A list of tuples containing key type labels and classes.
         """
-        preferred_key_types = [
-            ("RSA", getattr(paramiko, "RSAKey", None)),
-            ("ECDSA", getattr(paramiko, "ECDSAKey", None)),
-            ("Ed25519", getattr(paramiko, "Ed25519Key", None)),
-            ("DSS", getattr(paramiko, "DSSKey", None))
-        ]
-
-        key_types: list[Tuple[str, type]] = []
-        for key_name, key_type in preferred_key_types:
-            if key_type is not None:
-                key_types.append((key_name, key_type))
-
+        key_types = self._backend.get_supported_key_types()
         return key_types
 
     def _load_key(self, keyraw: str, keypasswd: str):
         """
-            Load a private key from raw text.
+            Load a private key from raw text with this object's backend.
 
             :param keyraw: Raw private key content.
             :param keypasswd: Password protecting the key.
 
-            :returns: Loaded Paramiko key object.
-        """
-        keybuffer = StringIO(keyraw)
+            :returns: The key object of the backend.
 
-        # Try different key types in order of common usage
-        key_types = self._get_supported_key_types()
-        if not key_types:
-            raise ConfigurationError("ERROR: No supported private key formats are available from Paramiko.")
-        
-        for _, key_type in key_types:
-            try:
-                keybuffer.seek(0)  # Reset buffer position for each attempt
-                pkey = key_type.from_private_key(keybuffer, password=keypasswd)
-                return pkey
-            except Exception:
-                continue
-        
-        attempted_formats = ", ".join(name for name, _ in key_types)
-        errmsg = f"ERROR: Unable to load private key from raw content. Tried {attempted_formats} formats."
-        raise ConfigurationError(errmsg)
+            :raises ConfigurationError: When the text is not a private key the backend can load.
+        """
+        pkey = self._backend.load_private_key(keyraw, keypasswd)
+        return pkey
 
     def _load_key_file(self, keyfile: str, keypasswd: str):
         """
-            Load a private key from a file path.
+            Load a private key from a file path with this object's backend.
 
-            :param keyfile: Path to the key file.
+            :param keyfile: Path to the key file; '~' and environment variables are expanded.
             :param keypasswd: Password protecting the key.
 
-            :returns: Loaded Paramiko key object.
+            :returns: The key object of the backend.
+
+            :raises ConfigurationError: When the file does not hold a private key the backend can load.
         """
         keyfile = os.path.expanduser(os.path.expandvars(keyfile))
 
-        # Try different key types in order of common usage
-        key_types = self._get_supported_key_types()
-        if not key_types:
-            raise ConfigurationError("ERROR: No supported private key formats are available from Paramiko.")
-        
-        for _, key_type in key_types:
-            try:
-                pkey = key_type.from_private_key_file(keyfile, password=keypasswd)
-                return pkey
-            except Exception:
-                continue
-        
-        attempted_formats = ", ".join(name for name, _ in key_types)
-        errmsg = f"ERROR: Unable to load private keyfile={keyfile}. Tried {attempted_formats} formats."
-        raise ConfigurationError(errmsg)
+        pkey = self._backend.load_private_key_file(keyfile, keypasswd)
+        return pkey
 
     def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024,
                              *, stdin: Optional[str] = None) -> Tuple[int, str, str]: # pylint: disable=no-self-use
@@ -1120,9 +1084,9 @@ class SshBase(ISystemContext):
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
 
-            :param ssh_runner: A :class:`paramiko.SSHClient` or :class:`paramiko.Channel` object that can be used to run a command on a remote machine.
+            :param ssh_runner: A connected client (:class:`ISshClient`) or an interactive channel (:class:`ISshChannel`) of either backend that can be used to run a command on a remote machine.
             :param command: The command that is to be run.
-            :param pty_params: A dictionary of parameters that are passed to paramiko to get a pty when running commands.
+            :param pty_params: A dictionary of parameters that are passed to the channel's get_pty() when running commands.
             :param inactivity_timeout: A timeout for inactivity between the local machine and remote machine.
             :param inactivity_interval: The interval to wait between attempts to interact or read from the remote machine.
             :param chunk_size: The size of the buffer to use when reading results from the remote machine.
