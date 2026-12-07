@@ -23,11 +23,10 @@ DEFAULT_SSH_ASPECTS = DEFAULT_CMD_ASPECTS
 
 def _collect_retryable_connection_errors() -> list:
     """
-        The exception classes that mean "the SSH server is not up (or not accepting this login) yet" on every
-        installed backend: paramiko's ``NoValidConnectionsError``, ``BadAuthenticationType`` and
-        ``AuthenticationException`` (in that order, as before W12 P2), then the ``native`` backend's
-        ``ConnectionRefusedError`` and :class:`SshAuthenticationError`.  The connection retry loop compares exact
-        classes, so each backend contributes the classes it raises.
+        The exception classes that mean "the SSH server is not up (or not accepting this login) yet": the ``native``
+        backend's ``ConnectionRefusedError`` and :class:`SshAuthenticationError` (paramiko's
+        ``NoValidConnectionsError``, ``BadAuthenticationType`` and ``AuthenticationException`` up to interop 1.x).
+        The connection retry loop compares exact classes, so each backend contributes the classes it raises.
 
         :returns: The list of exception classes.
     """

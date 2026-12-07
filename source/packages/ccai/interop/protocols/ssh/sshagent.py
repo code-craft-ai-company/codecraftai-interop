@@ -61,10 +61,11 @@ class SshAgent(SshBase):
                                      to auto-accept them for ephemeral lab devices (no MITM protection).
             :param known_hosts_path: Optional known_hosts file loaded in addition to the system one.
             :param aspects: Default command aspects for operations.
-            :param backend: The SSH backend, ``"paramiko"`` (the default) or ``"native"`` (codecraftai-protocol-ssh).
+            :param backend: The SSH backend: ``"native"`` (codecraftai-protocol-ssh), the only backend since interop
+                            2.0 (``"paramiko"`` is a ConfigurationError that says it was removed).
                             When ``None`` the primary credential's ``ssh_backend`` attribute decides (if the
                             credential has one and it is not ``None``), else the environment variable
-                            ``CCAI_SSH_BACKEND``, else ``"paramiko"``.  Sessions and tunnels opened by the agent use
+                            ``CCAI_SSH_BACKEND``, else ``"native"``.  Sessions and tunnels opened by the agent use
                             the same backend.  See :mod:`ccai.interop.protocols.ssh.sshbackend`.
 
             :raises ConfigurationError: When the backend is not one of the allowed names or its package is missing.
@@ -211,7 +212,7 @@ class SshAgent(SshBase):
             :param user: The registered name of the user role to use to lookup the credentials for running the command.
             :param pty_params: The pty parameters to use to request a PTY when running the command.
             :param aspects: The run aspects to use when running the command.
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
             :param stdin: Optional text written to the standard input of the command (UTF-8, exactly as given, so
                           add the trailing newline a program such as ``sudo -S`` expects); the write side of the
                           channel is then shut down so the command sees end-of-file.  Use it to pass a secret off
@@ -261,7 +262,7 @@ class SshAgent(SshBase):
 
             :param root_dir: The root directory to scan when creating the tree.
             :param depth: The depth to scan to
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
 
             :returns: A dictionary with a tree of information about the directory tree found on the remote system.
         """
@@ -287,7 +288,7 @@ class SshAgent(SshBase):
             Method that creates a directory listing for the folder.
 
             :param root_dir: The directory to scan when creating the tree.
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
 
             :returns: A dictionary that contains information about the items in the target directory.
         """
@@ -313,7 +314,7 @@ class SshAgent(SshBase):
             Method used to check if a remote directory exists.
 
             :param remotedir: The remote remotedir path to check for existence.
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
 
             :returns: ``True`` if the directory exists, otherwise ``False``.
         """
@@ -339,7 +340,7 @@ class SshAgent(SshBase):
             Method used to check if a remote file exists.
 
             :param remotepath: The remote file path to check for existence.
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
 
             :returns: ``True`` if the file exists, otherwise ``False``.
         """
@@ -366,7 +367,7 @@ class SshAgent(SshBase):
 
             :param remotepath: The remote file path to pull to the local file.
             :param localpath: The local file path to pull the content to.
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
         """
         cleanup_client = False
         try:
@@ -389,7 +390,7 @@ class SshAgent(SshBase):
 
             :param localpath: The local file path to push the content of to the remote file.
             :param remotepath: The remote file path to push content to.
-            :param ssh_client: An optional connected client to use for the operation: a ``paramiko.SSHClient`` or a client of either backend (:class:`ISshClient`).
+            :param ssh_client: An optional connected client to use for the operation: an :class:`ISshClient` (a :class:`NativeSshClient`).
         """
         cleanup_client = False
         try:

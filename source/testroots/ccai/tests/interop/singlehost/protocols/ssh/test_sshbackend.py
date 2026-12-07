@@ -1,6 +1,7 @@
 """
-    Tests of the SSH backend switch (W12 P2): how SshAgent / SshSession choose "paramiko" or "native", what each
-    backend's tables hold, and that the native backend works where paramiko is not installed.
+    Tests of the SSH backend switch (W12 P2): how SshAgent / SshSession choose their backend, what the backend's
+    tables hold, and that interop works without paramiko.  interop 2.0 removed the "paramiko" backend (W12 P4):
+    "native" is the only one, and selecting "paramiko" from any source is a ConfigurationError that says so.
 """
 
 import logging
@@ -21,7 +22,6 @@ from ccai.interop.protocols.ssh.sshbackend import (
     DEFAULT_SSH_BACKEND,
     SSH_BACKEND_ENVIRONMENT_VARIABLE,
     SSH_BACKEND_NATIVE,
-    SSH_BACKEND_PARAMIKO,
     SSH_BACKENDS,
     get_ssh_backend,
     resolve_ssh_backend_name,
@@ -33,6 +33,10 @@ from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS
 
 
 SECRET_PASSWORD = "s3cr3t-backend-pw"
+
+# The backend interop 2.0 removed, and the words its ConfigurationError must contain.
+REMOVED_BACKEND = "paramiko"
+REMOVAL_TEXT = "removed in codecraftai-interop 2.0"
 
 
 def make_credential(ssh_backend=None):
@@ -71,13 +75,13 @@ class EnvironmentPatch:
 
 def test_resolution_order_is_argument_then_credential_then_environment_then_default():
     env_native = {SSH_BACKEND_ENVIRONMENT_VARIABLE: "native"}
-    env_paramiko = {SSH_BACKEND_ENVIRONMENT_VARIABLE: "paramiko"}
+    env_removed = {SSH_BACKEND_ENVIRONMENT_VARIABLE: REMOVED_BACKEND}
 
-    testbase.assert_equal(resolve_ssh_backend_name("native", make_credential("paramiko"), env_paramiko)[0], "native")
-    testbase.assert_equal(resolve_ssh_backend_name("paramiko", make_credential("native"), env_native)[0], "paramiko")
-    testbase.assert_equal(resolve_ssh_backend_name(None, make_credential("native"), env_paramiko)[0], "native")
+    # A source that decides first means the later ones are never read (their 'paramiko' would be an error).
+    testbase.assert_equal(resolve_ssh_backend_name("native", make_credential(REMOVED_BACKEND), env_removed)[0], "native")
+    testbase.assert_equal(resolve_ssh_backend_name(None, make_credential("native"), env_removed)[0], "native")
     testbase.assert_equal(resolve_ssh_backend_name(None, make_credential(), env_native)[0], "native")
-    # The default is native since interop 1.10.0 (W12 P4; paramiko up to 1.9.0).
+    # The default is native (since interop 1.10.0; the only backend since 2.0).
     testbase.assert_equal(resolve_ssh_backend_name(None, make_credential(), {})[0], "native")
     testbase.assert_equal(resolve_ssh_backend_name(None, None, {})[0], "native")
     # 'None' on the credential and an empty variable count as not set.
@@ -85,7 +89,46 @@ def test_resolution_order_is_argument_then_credential_then_environment_then_defa
                           "native")
     # Case and surrounding spaces do not matter.
     testbase.assert_equal(resolve_ssh_backend_name(" Native ", None, {})[0], "native")
-    testbase.assert_equal(resolve_ssh_backend_name(None, None, {SSH_BACKEND_ENVIRONMENT_VARIABLE: "PARAMIKO"})[0], "paramiko")
+    testbase.assert_equal(resolve_ssh_backend_name(None, None, {SSH_BACKEND_ENVIRONMENT_VARIABLE: "NATIVE"})[0], "native")
+    return
+
+
+def test_the_removed_paramiko_backend_is_a_configuration_error_from_every_source():
+    """
+        W12 P4 (interop 2.0): "paramiko" from the argument, the credential or CCAI_SSH_BACKEND, in any case, raises
+        ConfigurationError saying the backend was removed in 2.0 and that 'native' is the only backend.
+    """
+    attempts = [
+        ("argument", lambda: resolve_ssh_backend_name(REMOVED_BACKEND, None, {})),
+        ("argument case", lambda: resolve_ssh_backend_name(" PARAMIKO ", None, {})),
+        ("credential", lambda: resolve_ssh_backend_name(None, make_credential(REMOVED_BACKEND), {})),
+        ("environment", lambda: resolve_ssh_backend_name(None, None, {SSH_BACKEND_ENVIRONMENT_VARIABLE: "Paramiko"})),
+        ("get_ssh_backend", lambda: get_ssh_backend(REMOVED_BACKEND)),
+        ("SshAgent backend=", lambda: SshAgent("127.0.0.1", make_credential(), backend=REMOVED_BACKEND)),
+        ("SshAgent credential", lambda: SshAgent("127.0.0.1", make_credential(REMOVED_BACKEND))),
+        ("SshSession backend=", lambda: SshSession("127.0.0.1", make_credential(), backend=REMOVED_BACKEND)),
+    ]
+    for label, attempt in attempts:
+        raised = None
+        with EnvironmentPatch(None):
+            try:
+                attempt()
+            except ConfigurationError as xcpt:
+                raised = xcpt
+        testbase.assert_true(raised is not None, "{}: 'paramiko' was accepted".format(label))
+        testbase.assert_true(REMOVAL_TEXT in str(raised), "{}: the error does not explain the removal: {}".format(
+            label, raised))
+        testbase.assert_true("'native'" in str(raised), "{}: the error does not name 'native': {}".format(label, raised))
+
+    with EnvironmentPatch(REMOVED_BACKEND):
+        raised = None
+        try:
+            SshAgent("127.0.0.1", make_credential())
+        except ConfigurationError as xcpt:
+            raised = xcpt
+        testbase.assert_true(raised is not None and REMOVAL_TEXT in str(raised), "CCAI_SSH_BACKEND=paramiko: %r" % raised)
+        # An explicit argument decides before the environment is read.
+        testbase.assert_equal(SshAgent("127.0.0.1", make_credential(), backend="native").backend, SSH_BACKEND_NATIVE)
     return
 
 
@@ -120,7 +163,8 @@ def test_unknown_backend_is_a_configuration_error_naming_the_allowed_values():
 
 @testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
 def test_agent_uses_the_backend_from_each_source(ssh_backend):
-    other = SSH_BACKEND_NATIVE if ssh_backend == SSH_BACKEND_PARAMIKO else SSH_BACKEND_PARAMIKO
+    # 'other' is a value that would be an error if it were read: the source that decides first wins.
+    other = REMOVED_BACKEND
     with EnvironmentPatch(None):
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential(), backend=ssh_backend).backend, ssh_backend)
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential(ssh_backend)).backend, ssh_backend)
@@ -129,7 +173,8 @@ def test_agent_uses_the_backend_from_each_source(ssh_backend):
     with EnvironmentPatch(ssh_backend):
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, ssh_backend)
         testbase.assert_equal(SshSession("127.0.0.1", make_credential()).backend, ssh_backend)
-        testbase.assert_equal(SshAgent("127.0.0.1", make_credential(other)).backend, other)
+    with EnvironmentPatch(other):
+        testbase.assert_equal(SshAgent("127.0.0.1", make_credential(ssh_backend)).backend, ssh_backend)
     with EnvironmentPatch("bogus"):
         raised = False
         try:
@@ -144,7 +189,8 @@ def test_agent_uses_the_backend_from_each_source(ssh_backend):
 
 @testbase.parametrize("ssh_backend", SSH_TEST_BACKENDS)
 def test_sessions_use_the_backend_of_their_agent_or_basis_session(ssh_backend):
-    other = SSH_BACKEND_NATIVE if ssh_backend == SSH_BACKEND_PARAMIKO else SSH_BACKEND_PARAMIKO
+    # 'other' would be an error if it were read: sessions take their agent's or basis session's backend instead.
+    other = REMOVED_BACKEND
     with EnvironmentPatch(other):
         agent = SshAgent("127.0.0.1", make_credential(), users={"admin": make_credential(other)}, backend=ssh_backend)
         session = agent.open_session()
@@ -187,38 +233,31 @@ def test_the_chosen_backend_is_logged_at_debug_without_secrets(ssh_backend):
 
 
 def test_backend_error_tables():
-    paramiko_backend = get_ssh_backend(SSH_BACKEND_PARAMIKO)
     native_backend = get_ssh_backend(SSH_BACKEND_NATIVE)
-    paramiko_module = sys.modules["paramiko"]
 
-    testbase.assert_equal(paramiko_backend.error_types, (paramiko_module.SSHException,))
+    testbase.assert_equal(SSH_BACKENDS, (SSH_BACKEND_NATIVE,))
     testbase.assert_equal(native_backend.error_types, ())
-    testbase.assert_equal(paramiko_backend.retryable_connection_errors,
-                          (paramiko_module.ssh_exception.NoValidConnectionsError,
-                           paramiko_module.ssh_exception.BadAuthenticationType,
-                           paramiko_module.ssh_exception.AuthenticationException))
     testbase.assert_equal(native_backend.retryable_connection_errors, (ConnectionRefusedError, SshAuthenticationError))
-    # UNDER_CONSTRUCTION_SSH_ASPECTS keeps paramiko's three classes first, in their order, then the native ones.
+    # UNDER_CONSTRUCTION_SSH_ASPECTS retries the native backend's classes (paramiko's are gone with interop 2.0).
     testbase.assert_equal(sshaspects.UNDER_CONSTRUCTION_SSH_ALLOWED_EXCEPTIONS,
-                          list(paramiko_backend.retryable_connection_errors) + list(native_backend.retryable_connection_errors))
+                          list(native_backend.retryable_connection_errors))
     testbase.assert_equal(list(sshaspects.UNDER_CONSTRUCTION_SSH_ASPECTS.allowed_connection_exceptions),
                           sshaspects.UNDER_CONSTRUCTION_SSH_ALLOWED_EXCEPTIONS)
     return
 
 
 def test_objects_are_used_with_the_backend_that_made_them():
-    testbase.assert_equal(ssh_backend_for(object()).name, SSH_BACKEND_PARAMIKO)
-    testbase.assert_equal(ssh_backend_for(sys.modules["paramiko"].SSHClient()).name, SSH_BACKEND_PARAMIKO)
     testbase.assert_equal(ssh_backend_for(NativeSshClient()).name, SSH_BACKEND_NATIVE)
+    # Objects interop did not make (an unwrapped protocol-ssh object, a test double) use the default backend.
+    testbase.assert_equal(ssh_backend_for(object()).name, DEFAULT_SSH_BACKEND)
     testbase.assert_true(get_ssh_backend(SSH_BACKEND_NATIVE).owns(NativeSshClient()))
     testbase.assert_true(not get_ssh_backend(SSH_BACKEND_NATIVE).owns(object()))
-    testbase.assert_true(get_ssh_backend(SSH_BACKEND_PARAMIKO).owns(object()))
     return
 
 
-def test_paramiko_is_imported_only_by_the_paramiko_backend_module():
+def test_no_module_of_interop_imports_paramiko():
     """
-        W12 P4 removes paramiko by deleting backends/paramikobackend.py: no other module of the package may import it.
+        W12 P4: interop 2.0 removed paramiko (backends/paramikobackend.py is gone); no module may import it.
     """
     import ccai.interop.protocols.ssh as ssh_package
     package_dir = os.path.dirname(ssh_package.__file__)
@@ -228,14 +267,13 @@ def test_paramiko_is_imported_only_by_the_paramiko_backend_module():
             if not name.endswith(".py"):
                 continue
             path = os.path.join(root, name)
-            if path.endswith(os.path.join("backends", "paramikobackend.py")):
-                continue
             with open(path, "r", encoding="utf-8") as source_file:
                 for lineno, line in enumerate(source_file, start=1):
                     stripped = line.strip()
                     if stripped.startswith("import paramiko") or stripped.startswith("from paramiko"):
                         offenders.append("{}:{}".format(os.path.relpath(path, package_dir), lineno))
-    testbase.assert_equal(offenders, [], "paramiko is imported outside the paramiko backend: %s" % offenders)
+    testbase.assert_equal(offenders, [], "paramiko is imported: %s" % offenders)
+    testbase.assert_true(not os.path.exists(os.path.join(package_dir, "backends", "paramikobackend.py")))
     return
 
 
@@ -256,7 +294,7 @@ NO_PARAMIKO_PROGRAM = textwrap.dedent('''
         get_ssh_backend("paramiko")
         print("paramiko-backend: loaded")
     except ConfigurationError as xcpt:
-        print("paramiko-backend: ConfigurationError", "'paramiko'" in str(xcpt))
+        print("paramiko-backend: ConfigurationError", "removed in codecraftai-interop 2.0" in str(xcpt))
     print("retryable:", [t.__name__ for t in sshaspects.UNDER_CONSTRUCTION_SSH_ALLOWED_EXCEPTIONS])
 
     cred = SshCredential(identifier="t", categories=["ssh"], username="tester", password="pw")
@@ -275,8 +313,9 @@ NO_PARAMIKO_PROGRAM = textwrap.dedent('''
 
 def test_the_native_backend_works_without_paramiko_installed():
     """
-        W12 P4 readiness: with paramiko unavailable the native backend connects and runs a command; selecting
-        "paramiko" is a ConfigurationError (not an ImportError), and the retry table holds the native classes only.
+        W12 P4: with paramiko unavailable interop imports, the native backend connects and runs a command; selecting
+        "paramiko" is a ConfigurationError (not an ImportError) that explains the removal, and the retry table holds
+        the native classes only.
     """
     import ccai.testshared
     # .../testroots/ccai/testshared -> .../testroots, the directory 'ccai.testshared' is imported from.
@@ -300,13 +339,11 @@ def test_the_native_backend_works_without_paramiko_installed():
 
 def test_default_backend_is_native():
     """
-        W12 P4: interop 1.10.0 makes the native backend (codecraftai-protocol-ssh) the default; paramiko is an
-        opt-in (``backend="paramiko"``, the credential's ``ssh_backend`` or ``CCAI_SSH_BACKEND=paramiko``).
+        W12 P4: the native backend (codecraftai-protocol-ssh) is the default since interop 1.10.0 and the only
+        backend since 2.0.
     """
     testbase.assert_equal(DEFAULT_SSH_BACKEND, SSH_BACKEND_NATIVE)
     with EnvironmentPatch(None):
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, SSH_BACKEND_NATIVE)
         testbase.assert_equal(SshSession("127.0.0.1", make_credential()).backend, SSH_BACKEND_NATIVE)
-    with EnvironmentPatch(SSH_BACKEND_PARAMIKO):
-        testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, SSH_BACKEND_PARAMIKO)
     return

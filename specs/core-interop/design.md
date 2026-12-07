@@ -165,39 +165,56 @@ class SshAgent(SshBase):
   never logged or shown in errors, reprs or failure reports.  It is refused with `SemanticError` on an interactive
   session or with a PTY (the terminal would echo it and the command would never see end-of-file).
 
-**SSH backends (W12 P2):** the SSH library is chosen per agent or session from two backends: `"native"`, which is
-codecraftai-protocol-ssh and the default since interop 1.10.0 (W12 P4), and `"paramiko"`, the default up to 1.9.0
-and an opt-in until interop 2.0 removes it. The order of precedence is:
+**SSH backends (W12):** interop runs SSH on `"native"`, which is codecraftai-protocol-ssh. It is the only backend
+since interop 2.0 (W12 P4). History: 1.9.0 added it next to paramiko, 1.10.0 made it the default, 2.0 removed the
+`"paramiko"` backend and the paramiko dependency. The backend is still resolved, so callers that name `"native"`
+keep working. The order of precedence is:
 
 1. The keyword `backend=` of `SshAgent`, `SshSession` and `SshBase.connect`.
 2. The attribute `ssh_backend` of the primary credential. It is read with `getattr`, so any credential object can
    carry it, and the codecraftai-credentials classes stay unchanged.
 3. The environment variable `CCAI_SSH_BACKEND`.
-4. Otherwise `"native"` (`"paramiko"` up to 1.9.0).
+4. Otherwise `"native"`.
 
-Case and surrounding spaces do not matter. Any other value raises `ConfigurationError`, and the error names the
-allowed values. The chosen backend and its source are logged at debug level.
+Case and surrounding spaces do not matter. `"paramiko"` from any source raises `ConfigurationError` that says the
+backend was removed in interop 2.0 and that `"native"` is the only backend. Any other unknown value raises
+`ConfigurationError` that names the allowed values. The chosen backend and its source are logged at debug level.
 
 Sessions opened from an agent or from a basis session use that agent's or session's backend. Jump hosts and the
 `users` credentials use it too.
 
-`backends/paramikobackend.py` is the only module that imports paramiko. Everything else talks to the backends
-through the interop types:
+No module of interop imports paramiko. Everything talks to the backend through the interop types:
 
-- the `ISsh*` protocols in `interfaces/`;
+- the `ISsh*` protocols in `interfaces/` (their method names follow paramiko's API, which interop used up to 1.x);
 - `SshBackend` in `sshbackend.py`;
 - the errors `SshError`, `SshAuthenticationError`, `SshHostKeyError`, `SshChannelOpenError` and `SshTimeout`.
 
-On the paramiko backend, behaviour and the objects returned (paramiko's own) are unchanged.
-
-The native backend returns interop wrappers and translates protocol-ssh's errors into the interop errors. It differs
-from paramiko in these ways:
+The native backend returns interop wrappers (`NativeSshClient`, `NativeSshTransport`, `NativeSshChannel`,
+`NativeSshSftpClient`) and translates protocol-ssh's errors into the interop errors. Compared with the paramiko
+backend of interop 1.x:
 
 - It offers the ssh-agent's keys only when the credential sets `allow_agent=True` (D65). Paramiko's default
-  `allow_agent=None` also offers them.
+  `allow_agent=None` also offered them.
 - The TCP connection and the jump channel are bounded by `aspects.connection_timeout`.
 - DSA keys are not supported.
 - It asks for the host key type recorded in known_hosts first.
+
+#### Migrating to 2.0
+
+What callers of interop 1.x must change:
+
+- `backend="paramiko"`, a credential's `ssh_backend="paramiko"` and `CCAI_SSH_BACKEND=paramiko` now raise
+  `ConfigurationError`. Drop the setting (or use `"native"`). To keep paramiko, pin `codecraftai-interop<2.0`.
+- `ssh_client=` parameters take an `ISshClient` made by interop (`NativeSshClient`, for example from
+  `SshAgent._create_client()` or `SshSession`); a `paramiko.SSHClient` is no longer accepted.
+- Objects interop returns are its native wrapper types, never paramiko's classes.
+- paramiko's exceptions (`SSHException`, `AuthenticationException`, `BadHostKeyException`, `ChannelException`,
+  `PipeTimeout`) are never raised. Catch interop's `SshError` family instead: `SshAuthenticationError`,
+  `SshHostKeyError`, `SshChannelOpenError`, `SshTimeout` (also a `TimeoutError`), and `OSError` for refused or
+  reset connections and SFTP failures.
+- paramiko is no longer installed with interop; a package that imports paramiko itself must depend on it directly.
+- `ccai.interop.protocols.ssh.SSH_BACKEND_PARAMIKO` and `ccai.interop.protocols.ssh.sshbase.SshJumpedClient` (the
+  paramiko jumped client) are gone; `SSH_BACKENDS` is `("native",)`.
 
 ### REST Client Base System
 

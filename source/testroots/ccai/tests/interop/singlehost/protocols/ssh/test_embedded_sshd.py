@@ -1,6 +1,7 @@
 """
     End-to-end tests of SshAgent / SshSession against codecraftai-protocol-ssh's embedded SSH server, run in-process
-    on 127.0.0.1 (W12 P2).  Every scenario runs on both SSH backends ("paramiko" and "native").
+    on 127.0.0.1 (W12 P2).  Every scenario runs on each SSH backend (SSH_TEST_BACKENDS: "native" only since interop
+    2.0, which removed "paramiko").
 
     The process handler tests run real programs (POSIX); the Python handler tests run on every platform.  Each case
     checks that no thread it started is left running (the process-wide ScopeMonitor timer excepted), and HOME points
@@ -25,7 +26,6 @@ from ccai.errors.exceptions import ConfigurationError, SemanticError, SkipError,
 from ccai.interop.aspects import AspectsCmd, LoggingPattern
 
 from ccai.interop.protocols.ssh import sshagent, sshaspects
-from ccai.interop.protocols.ssh.backends import paramikobackend
 from ccai.interop.protocols.ssh.exceptions import SshAuthenticationError, SshChannelOpenError, SshHostKeyError
 from ccai.interop.protocols.ssh.sshagent import SshAgent
 from ccai.interop.protocols.ssh.sshbackend import get_ssh_backend
@@ -471,7 +471,7 @@ RELAY_SCRIPT = "\n".join([
 
 def test_proxy_command_carries_the_connection():
     if os.name != "posix":
-        raise SkipError("paramiko's ProxyCommand waits on pipes with select(), which Windows does not support.")
+        raise SkipError("The ProxyCommand relay test needs a POSIX host (it waits on pipes with select()).")
 
     def scenario(srv, home, ssh_backend):
         script = os.path.join(home, "relay.py")
@@ -500,13 +500,8 @@ def test_a_refused_channel_is_a_channel_error():
                 raised = xcpt
         finally:
             client.close()
-        if ssh_backend == "paramiko":
-            expected = paramikobackend.paramiko.ChannelException
-        else:
-            expected = SshChannelOpenError
-        testbase.assert_true(isinstance(raised, expected), "a refused channel raised %r" % raised)
-        if ssh_backend == "native":
-            testbase.assert_true(isinstance(raised, ConnectionError) and raised.code is not None)
+        testbase.assert_true(isinstance(raised, SshChannelOpenError), "a refused channel raised %r" % raised)
+        testbase.assert_true(isinstance(raised, ConnectionError) and raised.code is not None)
         return
 
     run_embedded(scenario, process=False)
@@ -518,8 +513,7 @@ def test_a_refused_channel_is_a_channel_error():
 # ----------------------------------------------------------------------------------------------------------------
 
 def host_key_rejection(ssh_backend):
-    # paramiko: RejectPolicy's SSHException / BadHostKeyException (as before W12 P2); native: SshHostKeyError.
-    rtnval = paramikobackend.paramiko.SSHException if ssh_backend == "paramiko" else SshHostKeyError
+    rtnval = SshHostKeyError
     return rtnval
 
 
@@ -602,11 +596,7 @@ def _public_line(label):
 
 
 def auth_rejection(ssh_backend):
-    # paramiko: AuthenticationException (an SSHException); native: SshAuthenticationError.
-    if ssh_backend == "paramiko":
-        rtnval = paramikobackend.paramiko.AuthenticationException
-    else:
-        rtnval = SshAuthenticationError
+    rtnval = SshAuthenticationError
     return rtnval
 
 
@@ -628,15 +618,15 @@ def test_password_and_keyboard_interactive_authentication():
     run_embedded(scenario, process=False, allowed_auths=("password",))
 
     def kbd_scenario(srv, home, ssh_backend):
-        # A server that only offers keyboard-interactive: the password answers its single prompt (paramiko's
-        # auth_password fallback, protocol-ssh's password_fallback).
+        # A server that only offers keyboard-interactive: the password answers its single prompt (protocol-ssh's
+        # password_fallback).
         agent = new_agent(srv, home, ssh_backend)
         testbase.assert_equal(agent.run_cmd("echo kbd"), (0, "kbd\n", ""))
         testbase.assert_equal(srv.auth_methods, ["keyboard-interactive"])
         return
 
-    # paramiko's password -> keyboard-interactive fallback sends a second SSH_MSG_SERVICE_REQUEST ("ssh-userauth"),
-    # which OpenSSH accepts; protocol-ssh's embedded server accepts it since 1.10.1 (found by this test, D67).
+    # A password -> keyboard-interactive fallback may send a second SSH_MSG_SERVICE_REQUEST ("ssh-userauth"), which
+    # OpenSSH accepts; protocol-ssh's embedded server accepts it since 1.10.1 (found by this test, D67).
     run_on_each_backend(EmbeddedCase(kbd_scenario, process=False, allowed_auths=("keyboard-interactive",)))
     return
 
@@ -668,12 +658,7 @@ def test_ssh_agent_authentication_only_when_allowed():
                         denied.run_cmd("echo should-not-run")
                     except Exception as xcpt:
                         raised = xcpt
-                    if ssh_backend == "native":
-                        testbase.assert_true(isinstance(raised, SshAuthenticationError), repr(raised))
-                    else:
-                        # paramiko's default (allow_agent=None) offers the agent's keys: unchanged behaviour (D65).
-                        testbase.assert_true(raised is None or isinstance(raised, auth_rejection(ssh_backend)),
-                                             repr(raised))
+                    testbase.assert_true(isinstance(raised, SshAuthenticationError), repr(raised))
                 finally:
                     os.environ.pop("SSH_AUTH_SOCK", None)
                 return

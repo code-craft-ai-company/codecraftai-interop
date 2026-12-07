@@ -38,7 +38,6 @@ from ccai.interop.protocols.ssh.interfaces.isshchannel import ISshChannel
 from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
 from ccai.interop.protocols.ssh.planeresolver import resolve_dial_target, skipped_planes
 from ccai.interop.protocols.ssh.sshbackend import (
-    SSH_BACKEND_PARAMIKO,
     get_ssh_backend,
     resolve_ssh_backend_name,
     ssh_backend_for
@@ -66,20 +65,6 @@ from ccai.interop.protocols.ssh.sshhelpers import (
 )
 
 logger = getEnhancedLogger()
-
-
-def __getattr__(name: str):
-    """
-        Module attributes that are loaded on first use: ``SshJumpedClient``, the paramiko backend's jumped client,
-        which was defined here before W12 P2.  It is looked up lazily so importing this module does not import
-        paramiko.
-    """
-    if name == "SshJumpedClient":
-        paramiko_backend = get_ssh_backend(SSH_BACKEND_PARAMIKO)
-        backend_module = __import__(type(paramiko_backend).__module__, fromlist=["SshJumpedClient"])
-        rtnval = backend_module.SshJumpedClient
-        return rtnval
-    raise AttributeError("module {!r} has no attribute {!r}".format(__name__, name))
 
 
 class SshBase(ISystemContext):
@@ -121,10 +106,11 @@ class SshBase(ISystemContext):
             :param known_hosts_path: Optional known_hosts file to load in addition to the system
                                      known_hosts when ``verify_host_keys`` is ``True``.
             :param aspects: Default command aspects for operations.
-            :param backend: The SSH library to use: ``"paramiko"`` or ``"native"`` (codecraftai-protocol-ssh).
+            :param backend: The SSH library to use: ``"native"`` (codecraftai-protocol-ssh), the only backend since
+                            interop 2.0 (``"paramiko"`` is a ConfigurationError that says it was removed).
                             When ``None`` the primary credential's ``ssh_backend`` attribute (if it has one and it
                             is not ``None``) decides, else the environment variable ``CCAI_SSH_BACKEND``, else
-                            ``"native"`` (``"paramiko"`` up to 1.9.0).  The jump host and the ``users`` credentials use the same backend.
+                            ``"native"``.  The jump host and the ``users`` credentials use the same backend.
                             See :mod:`ccai.interop.protocols.ssh.sshbackend`.
 
             :raises ConfigurationError: When the backend is not one of the allowed names or its package is missing.
@@ -193,7 +179,7 @@ class SshBase(ISystemContext):
     @property
     def backend(self) -> str:
         """
-            The name of the SSH backend this object uses: ``"paramiko"`` or ``"native"``.
+            The name of the SSH backend this object uses: ``"native"``.
         """
         return self._backend_name
 
@@ -405,7 +391,7 @@ class SshBase(ISystemContext):
             :param verify_host_keys: Reject unknown host keys (default); ``False`` auto-accepts them.
             :param known_hosts_path: Optional known_hosts file to load in addition to the system one.
             :param aspects: Command aspects for operations.
-            :param backend: The SSH backend, ``"paramiko"`` or ``"native"``; ``None`` resolves it from the
+            :param backend: The SSH backend, ``"native"``; ``None`` resolves it from the
                 credential, ``CCAI_SSH_BACKEND`` or the default (see :meth:`__init__`).  It is passed to the
                 constructor only when given, so subclasses without the parameter keep working.
 
@@ -543,8 +529,7 @@ class SshBase(ISystemContext):
             :param session_user: The user role and associated credentials to use when creating the SSHClient.
 
             :returns: An SSHClient object connected to the remote machine under the default or specified user credential:
-                      a ``paramiko.SSHClient`` on the ``paramiko`` backend, a :class:`NativeSshClient` on the
-                      ``native`` backend.
+                      a :class:`NativeSshClient` (:class:`ISshClient`).
         """
         backend = self._backend
         cl_username = self._username

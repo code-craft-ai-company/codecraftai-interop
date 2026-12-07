@@ -3,14 +3,15 @@
     :platform: Darwin, Linux, Unix, Windows
     :synopsis: A fake paramiko-shaped exec channel that records what would go on the wire.
 
-    :class:`FakeExecClient` stands in for a connected :class:`paramiko.SSHClient`; its transport opens a
+    :class:`FakeExecClient` stands in for a connected client with the paramiko-shaped methods of
+    :class:`ISshClient` (the shape protocol-ssh's client has too); its transport opens a
     :class:`FakeExecChannel` that records the command, every chunk sent to the command's standard input and the
     order of the send / shutdown_write events.  Like ``cat``, the channel echoes its standard input to stdout once
     the write side is shut down.  No socket is opened.
 
-    :func:`make_fake_exec_client` gives the client of either SSH backend: the paramiko-shaped fake itself, or the
-    fake behind the ``native`` backend's :class:`NativeSshClient` wrapper (whose transport and channels wrap the
-    fake's), so the same test runs through each backend's code path.
+    :func:`make_fake_exec_client` gives the client of an SSH backend: the fake behind the ``native`` backend's
+    :class:`NativeSshClient` wrapper (whose transport and channels wrap the fake's), so the test runs through the
+    backend's code path.
 """
 
 from typing import List, Optional
@@ -130,14 +131,15 @@ class FakeExecClient:
 
 def make_fake_exec_client(backend: str, channel: Optional[FakeExecChannel] = None):
     """
-        :param backend: "paramiko" or "native".
+        :param backend: "native" (the only SSH backend since interop 2.0).
         :param channel: The channel the client's transport opens; a new :class:`FakeExecChannel` when ``None``.
 
-        :returns: A :class:`FakeExecClient` ("paramiko"), or one wrapped in :class:`NativeSshClient` ("native").
+        :returns: A :class:`FakeExecClient` wrapped in :class:`NativeSshClient`.
     """
+    from ccai.interop.protocols.ssh.backends.nativesshclient import NativeSshClient
+    from ccai.interop.protocols.ssh.sshbackend import normalize_ssh_backend_name
+
+    normalize_ssh_backend_name(backend, "the test backend")
     client = FakeExecClient(channel)
-    rtnval = client
-    if backend == "native":
-        from ccai.interop.protocols.ssh.backends.nativesshclient import NativeSshClient
-        rtnval = NativeSshClient(client)
+    rtnval = NativeSshClient(client)
     return rtnval

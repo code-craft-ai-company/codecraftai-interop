@@ -20,7 +20,6 @@ from ccai.interop.protocols.ssh.exceptions import (
 from ccai.interop.protocols.ssh.sshagent import SshAgent
 from ccai.interop.protocols.ssh.sshbackend import (
     SSH_BACKEND_NATIVE,
-    SSH_BACKEND_PARAMIKO,
     SSH_BACKENDS
 )
 from ccai.interop.protocols.ssh.sshsession import SshSession
@@ -28,7 +27,6 @@ from ccai.interop.protocols.ssh.sshtunnel import SshTunnel
 
 __all__ = [
     "SSH_BACKEND_NATIVE",
-    "SSH_BACKEND_PARAMIKO",
     "SSH_BACKENDS",
     "SshAgent",
     "SshAuthenticationError",

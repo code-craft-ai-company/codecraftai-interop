@@ -11,18 +11,21 @@ from ccai.interop.aspects import AspectsCmd
 from ccai.testbase.mocking import create_module_patch
 
 from ccai.interop.protocols.ssh import sshagent
-from ccai.interop.protocols.ssh.backends import paramikobackend
 from ccai.interop.protocols.ssh.exceptions import SshHostKeyError
 from ccai.interop.protocols.ssh.sshbase import SshBase
 from ccai.interop.protocols.ssh.sshconst import SshJumpParams
 from ccai.interop.protocols.ssh.sshsession import SshSession
 
-from ccai.testshared.fakes.loopback_sshd import LOOPBACK_SSHD_SUPPORTED, LoopbackSshServer
+from ccai.testshared.fakes.embedded_sshd import (
+    EXEC_MODE_STATUS_FIRST,
+    PROCESS_HANDLER_SUPPORTED,
+    EmbeddedSshServer
+)
 from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, run_on_each_backend
 
-# Every test of this module that builds an SshAgent runs on both backends (W12 P2); the loopback tests drive each
-# client backend against the paramiko loopback server (test_embedded_sshd.py has the protocol-ssh server twins).
-# The signature tests inspect the classes, which are the same for both backends.
+# Every test of this module that builds an SshAgent runs on each SSH backend (SSH_TEST_BACKENDS; native only since
+# interop 2.0); the loopback tests drive the client against codecraftai-protocol-ssh's embedded server (they ran
+# against a paramiko loopback server up to interop 1.x).
 
 
 class DummyCred:
@@ -133,7 +136,7 @@ def test_get_home_directory_forwards_aspects(ssh_backend):
 
 
 # ----------------------------------------------------------------------------------------------
-# Loopback tests: an in-process paramiko server on 127.0.0.1 (see ccai.testshared.fakes.loopback_sshd).
+# Loopback tests: protocol-ssh's embedded server on 127.0.0.1 (see ccai.testshared.fakes.embedded_sshd).
 # The server has a random host key, so the agents opt out of host key verification unless the test
 # is about verification.
 # ----------------------------------------------------------------------------------------------
@@ -146,8 +149,8 @@ def _loopback_cred(username="tester", password="pw"):
 
 
 def _require_loopback_sshd():
-    if not LOOPBACK_SSHD_SUPPORTED:
-        raise SkipError("The loopback SSH server needs a POSIX host (pty).")
+    if not PROCESS_HANDLER_SUPPORTED:
+        raise SkipError("The loopback SSH server needs a POSIX host (pty, bash).")
     return
 
 
@@ -159,7 +162,7 @@ def test_output_after_exit_status_is_not_dropped():
 
     def case(ssh_backend):
         expected = "".join("%d\n" % i for i in range(1, 20001))
-        with LoopbackSshServer(exec_mode="status_first") as srv:
+        with EmbeddedSshServer(exec_mode=EXEC_MODE_STATUS_FIRST) as srv:
             agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
                                       aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             status, stdout, _ = agent.run_cmd("seq 1 20000", aspects=LOOPBACK_ASPECTS)
@@ -199,15 +202,13 @@ def test_agent_rejects_an_unknown_host_key_by_default():
             empty_known_hosts = os.path.join(tdir, "known_hosts")
             with open(empty_known_hosts, "w") as khfile:
                 khfile.write("")
-            with LoopbackSshServer() as srv:
+            with EmbeddedSshServer() as srv:
                 agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, known_hosts_path=empty_known_hosts,
                                           aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
-                # paramiko raises its SSHException (as before W12 P2); the native backend raises SshHostKeyError.
-                rejection = paramikobackend.paramiko.SSHException if ssh_backend == "paramiko" else SshHostKeyError
                 accepted = True
                 try:
                     agent.run_cmd("true", aspects=LOOPBACK_ASPECTS)
-                except rejection:
+                except SshHostKeyError:
                     accepted = False
                 authenticated = list(srv.authenticated_users)
         testbase.assert_true(not accepted, "an unknown loopback host key was accepted by default")
@@ -227,7 +228,7 @@ def test_agent_accepts_a_host_key_from_known_hosts_path():
     def case(ssh_backend):
         with tempfile.TemporaryDirectory() as tdir:
             known_hosts = os.path.join(tdir, "known_hosts")
-            with LoopbackSshServer() as srv:
+            with EmbeddedSshServer() as srv:
                 with open(known_hosts, "w") as khfile:
                     khfile.write(srv.known_hosts_line())
                 agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, known_hosts_path=known_hosts,
@@ -261,7 +262,7 @@ def test_jump_params_object_is_usable():
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             jump = SshJumpParams(host="127.0.0.1", credential=_loopback_cred(), port=srv.port)
             agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, jump=jump, verify_host_keys=False,
                                       aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
@@ -283,7 +284,7 @@ def test_non_utf8_command_output_does_not_raise():
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
                                       aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             status, stdout, _ = agent.run_cmd("printf 'ok\\377\\376'", aspects=LOOPBACK_ASPECTS)
@@ -380,7 +381,7 @@ def test_loopback_run_cmd_stdin_reaches_the_command_and_ends_with_eof():
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
                                       aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             status, stdout, stderr = agent.run_cmd("cat", stdin=STDIN_SECRET + "\nsecond line\n", aspects=LOOPBACK_ASPECTS)
@@ -417,7 +418,7 @@ def test_loopback_run_cmd_stdin_is_off_the_command_line_and_not_logged():
         root_logger.addHandler(handler)
         root_logger.setLevel(logging.DEBUG)
         try:
-            with LoopbackSshServer() as srv:
+            with EmbeddedSshServer() as srv:
                 agent = sshagent.SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False,
                                           aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
                 result = agent.run_cmd(command, stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)

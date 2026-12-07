@@ -18,8 +18,8 @@ from ccai.interop.protocols.ssh.interfaces.isshsftpattributes import ISshSftpAtt
 
 class ISshSftpClient(Protocol):
     """
-        An SFTP session with the methods of ``paramiko.SFTPClient`` that interop uses.  ``paramiko.SFTPClient`` and
-        the ``native`` backend's :class:`NativeSshSftpClient` both match it.  Every failure is an :class:`OSError`
+        An SFTP session with the methods of ``paramiko.SFTPClient`` that interop uses.  The ``native`` backend's
+        :class:`NativeSshSftpClient` matches it.  Every failure is an :class:`OSError`
         (``FileNotFoundError``, ``PermissionError``, ...), as paramiko's ``IOError``.
     """
 

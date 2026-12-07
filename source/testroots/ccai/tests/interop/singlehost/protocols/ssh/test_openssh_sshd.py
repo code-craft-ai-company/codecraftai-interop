@@ -1,6 +1,6 @@
 """
-    End-to-end tests of SshAgent against a local, unprivileged OpenSSH sshd on 127.0.0.1 (W12 P2), on both SSH
-    backends.  A smaller set than the embedded server tests: what a real OpenSSH server could answer differently.
+    End-to-end tests of SshAgent against a local, unprivileged OpenSSH sshd on 127.0.0.1 (W12 P2), on each SSH
+    backend (native only since interop 2.0).  A smaller set than the embedded server tests: what a real OpenSSH server could answer differently.
 
     sshd authenticates only the current OS user, with public keys (see testshared/fakes/openssh_sshd.py).  The tests
     are skipped, with the reason, when sshd or ssh-keygen is missing, on Windows, or when sshd does not start.
@@ -14,7 +14,6 @@ from ccai.credentials.sshcredential import SshCredential
 from ccai.errors.exceptions import SkipError
 from ccai.interop.aspects import AspectsCmd
 
-from ccai.interop.protocols.ssh.backends import paramikobackend
 from ccai.interop.protocols.ssh.exceptions import SshAuthenticationError, SshHostKeyError
 from ccai.interop.protocols.ssh.sshagent import SshAgent
 from ccai.interop.protocols.ssh.sshconst import SshJumpParams
@@ -142,25 +141,16 @@ def test_openssh_host_keys_are_verified():
         try:
             SshAgent("127.0.0.1", key_credential(sshd), port=sshd.port, known_hosts_path=empty, aspects=E2E_ASPECTS,
                      backend=ssh_backend).run_cmd("echo should-not-run")
-        except paramikobackend.paramiko.SSHException if ssh_backend == "paramiko" else SshHostKeyError:
+        except SshHostKeyError:
             rejected = True
         testbase.assert_true(rejected, "an unknown host key was accepted by default")
 
         # Only the RSA host key is recorded while sshd also has Ed25519 and ECDSA keys.  Native asks for the recorded
-        # key type first (as OpenSSH's ssh does) and connects; paramiko negotiates Ed25519 and rejects the key as
-        # not matching (BadHostKeyException), as it did before W12 P2.  Both are safe: no unverified key is used.
+        # key type first (as OpenSSH's ssh does) and connects; no unverified key is used.
         only_rsa = sshd.write_known_hosts(home, labels=("rsa",), filename="rsa_known_hosts")
         agent = SshAgent("127.0.0.1", key_credential(sshd), port=sshd.port, known_hosts_path=only_rsa,
                          aspects=E2E_ASPECTS, backend=ssh_backend)
-        if ssh_backend == "native":
-            testbase.assert_equal(agent.run_cmd("echo rsa-host-key"), (0, "rsa-host-key\n", ""))
-        else:
-            rejected = False
-            try:
-                agent.run_cmd("echo should-not-run")
-            except paramikobackend.paramiko.BadHostKeyException:
-                rejected = True
-            testbase.assert_true(rejected, "paramiko accepted a host key that is not the recorded one")
+        testbase.assert_equal(agent.run_cmd("echo rsa-host-key"), (0, "rsa-host-key\n", ""))
         return
 
     run_against_openssh(scenario)
@@ -188,18 +178,17 @@ def test_openssh_agent_authentication():
                                        allow_agent=True)
             agent = new_agent(sshd, home, ssh_backend, credential=credential)
             testbase.assert_equal(agent.run_cmd("echo agent"), (0, "agent\n", ""))
-            if ssh_backend == "native":
-                # Native offers the agent only with allow_agent=True (D65): a key credential for a key sshd does not
-                # know fails even though the agent holds an authorized key.
-                stranger, _ = write_client_key(home, "ed25519")
-                denied = new_agent(sshd, home, ssh_backend, credential=SshCredential(
-                    identifier="stranger", categories=["ssh"], username=sshd.username, keyfile=stranger))
-                raised = None
-                try:
-                    denied.run_cmd("echo should-not-run")
-                except SshAuthenticationError as xcpt:
-                    raised = xcpt
-                testbase.assert_true(raised is not None, "the agent was offered without allow_agent")
+            # Native offers the agent only with allow_agent=True (D65): a key credential for a key sshd does not
+            # know fails even though the agent holds an authorized key.
+            stranger, _ = write_client_key(home, "ed25519")
+            denied = new_agent(sshd, home, ssh_backend, credential=SshCredential(
+                identifier="stranger", categories=["ssh"], username=sshd.username, keyfile=stranger))
+            raised = None
+            try:
+                denied.run_cmd("echo should-not-run")
+            except SshAuthenticationError as xcpt:
+                raised = xcpt
+            testbase.assert_true(raised is not None, "the agent was offered without allow_agent")
         finally:
             os.environ.pop("SSH_AUTH_SOCK", None)
             agent_process.stop()

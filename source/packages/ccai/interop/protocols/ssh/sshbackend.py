@@ -6,14 +6,12 @@
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 
-    interop runs its SSH connections on one of two libraries (W12 P2; the default is ``"native"`` since 1.10.0,
-    W12 P4):
+    interop runs its SSH connections on codecraftai-protocol-ssh, the ``"native"`` backend.  The objects interop
+    hands out are interop's own types (:mod:`ccai.interop.protocols.ssh.backends.nativesshclient` and its siblings),
+    which offer the paramiko-shaped methods of the interfaces in :mod:`ccai.interop.protocols.ssh.interfaces`.
 
-    * ``"native"`` (the default): codecraftai-protocol-ssh.  The objects interop hands out are interop's own types
-      (:mod:`ccai.interop.protocols.ssh.backends.nativesshclient` and its siblings), which offer the paramiko-shaped
-      methods of the interfaces in :mod:`ccai.interop.protocols.ssh.interfaces`.
-    * ``"paramiko"`` (opt-in, until interop 2.0 removes it): paramiko, as interop did up to 1.9.0.  The objects
-      interop hands out (clients, transports, channels, SFTP clients) are paramiko's own, unchanged.
+    History (W12): interop 1.9.0 added the native backend next to paramiko, 1.10.0 made it the default, and 2.0
+    removed the ``"paramiko"`` backend.  Selecting ``"paramiko"`` is a :class:`ConfigurationError` that says so.
 
     The backend of an :class:`SshAgent` / :class:`SshSession` is chosen when it is created, in this order:
 
@@ -21,13 +19,11 @@
     2. the ``ssh_backend`` attribute of the primary credential, when the credential has one (read with ``getattr``,
        so any credential class may carry it; ``None`` means "not set");
     3. the environment variable ``CCAI_SSH_BACKEND``;
-    4. ``"native"`` (``"paramiko"`` up to interop 1.9.0).
+    4. ``"native"``.
 
     Values are compared without case and surrounding spaces.  Any other value is a :class:`ConfigurationError`
     that names the allowed values.  Sessions opened from an agent or a basis session use the backend of that agent
-    or session.  Every library specific call of interop goes through :class:`SshBackend`, and paramiko is imported
-    only by :mod:`ccai.interop.protocols.ssh.backends.paramikobackend`, so removing paramiko (W12 P4) means deleting
-    that module and the names that refer to it here.
+    or session.  Every library specific call of interop goes through :class:`SshBackend`.
 """
 
 __author__ = "Myron Walker"
@@ -51,13 +47,15 @@ from ccai.interop.protocols.ssh.interfaces.isshsftpclient import ISshSftpClient
 
 logger = getEnhancedLogger()
 
-SSH_BACKEND_PARAMIKO = "paramiko"
 SSH_BACKEND_NATIVE = "native"
 
-# The backends interop can run SSH on, and the default.  W12 P4: native is the default since 1.10.0 (paramiko
-# up to 1.9.0); interop 2.0 removes "paramiko".
-SSH_BACKENDS = (SSH_BACKEND_PARAMIKO, SSH_BACKEND_NATIVE)
+# The backends interop can run SSH on, and the default.  W12 P4: native is the default since 1.10.0, and the only
+# backend since 2.0.
+SSH_BACKENDS = (SSH_BACKEND_NATIVE,)
 DEFAULT_SSH_BACKEND = SSH_BACKEND_NATIVE
+
+# The backend interop 2.0 removed.  Selecting it is a ConfigurationError that explains the removal.
+REMOVED_SSH_BACKEND_PARAMIKO = "paramiko"
 
 # The environment variable and the credential attribute that select a backend when no argument does.
 SSH_BACKEND_ENVIRONMENT_VARIABLE = "CCAI_SSH_BACKEND"
@@ -65,7 +63,6 @@ SSH_BACKEND_CREDENTIAL_ATTRIBUTE = "ssh_backend"
 
 # Where each backend is implemented, and the package it needs.
 SSH_BACKEND_MODULES = {
-    SSH_BACKEND_PARAMIKO: ("ccai.interop.protocols.ssh.backends.paramikobackend", "ParamikoSshBackend", "paramiko"),
     SSH_BACKEND_NATIVE: ("ccai.interop.protocols.ssh.backends.nativebackend", "NativeSshBackend",
                          "codecraftai-protocol-ssh"),
 }
@@ -87,7 +84,7 @@ class SshBackend:
         a timeout.  Everything else interop does goes through the paramiko-shaped methods of the objects the backend
         creates (see :mod:`ccai.interop.protocols.ssh.interfaces`).
 
-        Implementations: :class:`ParamikoSshBackend` (``"paramiko"``) and :class:`NativeSshBackend` (``"native"``).
+        Implementation: :class:`NativeSshBackend` (``"native"``).
     """
 
     def __init__(self, name: str, library: str):
@@ -117,8 +114,8 @@ class SshBackend:
     def error_types(self) -> Tuple[type, ...]:
         """
             The exception classes of the library that callers of this backend may see, in addition to interop's own
-            :class:`SshError` family and the built-in :class:`OSError` / :class:`TimeoutError` classes.  paramiko:
-            ``(paramiko.SSHException,)``; native: ``()`` (its errors are raised as interop's own classes).
+            :class:`SshError` family and the built-in :class:`OSError` / :class:`TimeoutError` classes.  The native
+            backend: ``()`` (its errors are raised as interop's own classes).
         """
         raise AbstractMethodError("SshBackend.error_types must be overloaded by '{}'.".format(type(self).__name__)) from None
 
@@ -296,8 +293,7 @@ class SshBackendObject:
         The base of the interop-owned SSH objects a backend hands out (the ``native`` backend's clients, transports,
         channels and SFTP clients).  It records which backend made the object, so the functions that are given one
         (for example :func:`ssh_execute_command_in_channel`) use the same backend.  Objects that are not
-        :class:`SshBackendObject` instances, which includes paramiko's own objects, belong to the ``paramiko``
-        backend.
+        :class:`SshBackendObject` instances are used with the default (``native``) backend.
     """
 
     def __init__(self, backend_name: str):
@@ -330,6 +326,16 @@ def normalize_ssh_backend_name(value: Any, source: str) -> str:
     if isinstance(value, str):
         candidate = value.strip().lower()
 
+    if candidate == REMOVED_SSH_BACKEND_PARAMIKO:
+        err_msg_lines = [
+            "The SSH backend {!r} given by {} was removed in codecraftai-interop 2.0.".format(value, source),
+            "ALLOWED: {}".format(", ".join("'{}'".format(name) for name in SSH_BACKENDS)),
+            "'native' (codecraftai-protocol-ssh) is the only backend: drop the setting, or set it to 'native'.  To "
+            "keep paramiko, pin codecraftai-interop<2.0."
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ConfigurationError(err_msg) from None
+
     if candidate is None or candidate not in SSH_BACKENDS:
         allowed = ", ".join("'{}'".format(name) for name in SSH_BACKENDS)
         err_msg_lines = [
@@ -348,7 +354,7 @@ def resolve_ssh_backend_name(backend: Optional[str] = None, credential: Optional
                              environ: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
     """
         Decides which backend to use: the ``backend`` argument, else the credential's ``ssh_backend`` attribute, else
-        the environment variable ``CCAI_SSH_BACKEND``, else ``"paramiko"``.  An empty environment variable counts as
+        the environment variable ``CCAI_SSH_BACKEND``, else ``"native"``.  An empty environment variable counts as
         not set.
 
         :param backend: The backend that was asked for explicitly, or ``None``.
@@ -391,8 +397,7 @@ def resolve_ssh_backend_name(backend: Optional[str] = None, credential: Optional
 
 def get_ssh_backend(name: str) -> SshBackend:
     """
-        Returns the backend of a name, importing its module the first time.  paramiko is only imported when the
-        ``paramiko`` backend is used.
+        Returns the backend of a name, importing its module the first time.
 
         :param name: One of :data:`SSH_BACKENDS` (other spellings are normalized as by
                      :func:`normalize_ssh_backend_name`).
@@ -443,8 +448,8 @@ def _load_ssh_backend(canonical: str) -> SshBackend:
 def ssh_backend_for(ssh_object: Any) -> SshBackend:
     """
         The backend an SSH object belongs to: the backend that made an interop-owned object
-        (:class:`SshBackendObject`), and the ``paramiko`` backend for anything else (paramiko's own objects and
-        objects shaped like them).
+        (:class:`SshBackendObject`), and the default (``native``) backend for anything else, such as a
+        codecraftai-protocol-ssh object that is not wrapped or a test double shaped like one.
 
         :param ssh_object: A client, transport, channel or SFTP client.
 
@@ -453,8 +458,7 @@ def ssh_backend_for(ssh_object: Any) -> SshBackend:
     if isinstance(ssh_object, SshBackendObject):
         backend = get_ssh_backend(ssh_object.backend_name)
     else:
-        # The paramiko-typed compatibility: interop's API has always accepted paramiko objects (W12 P4 removes it).
-        backend = get_ssh_backend(SSH_BACKEND_PARAMIKO)
+        backend = get_ssh_backend(DEFAULT_SSH_BACKEND)
     return backend
 
 

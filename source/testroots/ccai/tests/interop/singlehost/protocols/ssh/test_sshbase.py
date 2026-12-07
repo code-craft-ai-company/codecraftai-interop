@@ -6,13 +6,12 @@ import shutil
 import ccai.testbase as testbase
 from ccai.credentials.sshcredential import SshCredential
 from ccai.interop.protocols.ssh import sshbase
-from ccai.interop.protocols.ssh.backends import paramikobackend
 from ccai.interop.protocols.ssh.sshconst import TEMPLATE_COMMAND_SUCCESS, TEMPLATE_COMMAND_FAILURE
 from ccai.errors.exceptions import SemanticError
 from ccai.errors.xtraceback import format_exception
 from ccai.interop.aspects import ActionPattern, AspectsCmd, LoggingPattern
 from ccai.interop.protocols.ssh.sshhelpers import RedactedInput
-from ccai.testbase.mocking import create_class_patch, create_module_patch
+from ccai.testbase.mocking import create_module_patch
 
 from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, make_fake_exec_client
 from ccai.testshared.fakes.ssh_test_keys import CLIENT_KEY_TYPES, private_key_text, write_client_key
@@ -21,9 +20,8 @@ from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, make_private_dir,
 from ccai.protocols.ssh.sshkeys import SshECDSAKey, SshEd25519Key, SshRSAKey
 
 
-# Every test of this module that builds an SshBase runs on both backends (W12 P2).  The key loading tests patch
-# paramiko's key classes on the paramiko backend (which moved from sshbase to backends.paramikobackend) and load
-# real key files on the native backend, whose single loader recognizes the key type itself.
+# Every test of this module that builds an SshBase runs on each SSH backend (SSH_TEST_BACKENDS; native only since
+# interop 2.0).  The key loading tests load real key files; the native loader recognizes the key type itself.
 
 
 class DummySsh(sshbase.SshBase):
@@ -43,49 +41,12 @@ def create_ssh(backend=None):
     return ssh
 
 
-def test_load_key_file_prefers_rsa():
-    ssh = create_ssh("paramiko")  # the paramiko loader (native is the default since 1.10.0)
-    with create_class_patch(paramikobackend.paramiko.RSAKey, "from_private_key_file") as rsa_patch, \
-         create_class_patch(paramikobackend.paramiko.ECDSAKey, "from_private_key_file") as ecdsa_patch, \
-         create_class_patch(paramikobackend.paramiko.Ed25519Key, "from_private_key_file") as ed_patch:
-        rsa_patch.configure(return_value="rsa")
-        ecdsa_patch.configure(side_effect=lambda *a, **k: (_ for _ in ()).throw(Exception("no")))
-        ed_patch.configure(side_effect=lambda *a, **k: (_ for _ in ()).throw(Exception("no")))
-        result = ssh._load_key_file("/tmp/key", "pw")
-        rsa_patch.assert_called_once_with("/tmp/key", password="pw")
-        testbase.assert_equal(ecdsa_patch.call_count, 0)
-        testbase.assert_equal(ed_patch.call_count, 0)
-        testbase.assert_equal(result, "rsa")
-    return
-
-
-def test_load_key_file_raises_when_all_fail():
-    ssh = create_ssh("paramiko")  # the paramiko loader (native is the default since 1.10.0)
-    with create_class_patch(paramikobackend.paramiko.RSAKey, "from_private_key_file") as rsa_patch, \
-         create_class_patch(paramikobackend.paramiko.ECDSAKey, "from_private_key_file") as ecdsa_patch, \
-         create_class_patch(paramikobackend.paramiko.Ed25519Key, "from_private_key_file") as ed_patch:
-        rsa_patch.configure(side_effect=lambda *a, **k: (_ for _ in ()).throw(Exception("fail")))
-        ecdsa_patch.configure(side_effect=lambda *a, **k: (_ for _ in ()).throw(Exception("fail")))
-        ed_patch.configure(side_effect=lambda *a, **k: (_ for _ in ()).throw(Exception("fail")))
-        raised = False
-        try:
-            ssh._load_key_file("/tmp/key", "pw")
-        except sshbase.ConfigurationError:
-            raised = True
-        testbase.assert_equal(raised, True)
-    return
-
-
 NATIVE_KEY_CLASSES = {"ed25519": SshEd25519Key, "ecdsa": SshECDSAKey, "rsa": SshRSAKey}
-PARAMIKO_KEY_CLASS_NAMES = {"ed25519": "Ed25519Key", "ecdsa": "ECDSAKey", "rsa": "RSAKey"}
 KEY_PASSPHRASE = "k3y-passphrase"
 
 
 def expected_key_class(ssh_backend, label):
-    if ssh_backend == "paramiko":
-        rtnval = getattr(paramikobackend.paramiko, PARAMIKO_KEY_CLASS_NAMES[label])
-    else:
-        rtnval = NATIVE_KEY_CLASSES[label]
+    rtnval = NATIVE_KEY_CLASSES[label]
     return rtnval
 
 

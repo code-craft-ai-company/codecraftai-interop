@@ -152,8 +152,8 @@ class NativeSshClient(SshBackendObject, ISshClient):
 class NativeSshJumpedClient(NativeSshClient):
     """
         A :class:`NativeSshClient` whose connection runs over a 'direct-tcpip' channel of a second client connected
-        to a jump host.  Closing it also closes the jump host client (as the paramiko backend's
-        ``SshJumpedClient``).
+        to a jump host.  Closing it also closes the jump host client (as interop 1.x's paramiko
+        ``SshJumpedClient`` did).
 
         :param jump_client: The connected client of the jump host.
     """

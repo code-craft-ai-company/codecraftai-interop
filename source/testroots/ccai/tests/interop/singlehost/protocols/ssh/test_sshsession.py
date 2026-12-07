@@ -9,17 +9,16 @@ from ccai.testbase.mocking import create_class_patch, create_module_patch
 from ccai.errors.exceptions import SemanticError, SkipError
 import socket
 
-from ccai.interop.protocols.ssh.backends import paramikobackend
 from ccai.interop.protocols.ssh.backends.nativesshchannel import NativeSshChannel
 from ccai.testshared.fakes.fake_native_channel import FakeNativeChannel
-from ccai.testshared.fakes.loopback_sshd import LOOPBACK_SSHD_SUPPORTED, LoopbackSshServer
+from ccai.testshared.fakes.embedded_sshd import PROCESS_HANDLER_SUPPORTED, EmbeddedSshServer
 from ccai.testshared.fakes.fake_ssh_exec import FakeExecChannel, make_fake_exec_client
 from ccai.testshared.sshbackendcases import SSH_TEST_BACKENDS, run_on_each_backend
 from ccai.interop.protocols.ssh.sshagent import SshAgent
 
-# Every test of this module that builds an SshSession runs on both backends (W12 P2).  The loopback tests drive
-# each client backend against the paramiko loopback server; test_embedded_sshd.py runs the same scenarios against
-# protocol-ssh's server.  _contains_interactive_prompt is a pure text check with no backend.
+# Every test of this module that builds an SshSession runs on each SSH backend (SSH_TEST_BACKENDS; native only
+# since interop 2.0).  The loopback tests drive the client against codecraftai-protocol-ssh's embedded server (a
+# paramiko loopback server up to interop 1.x).  _contains_interactive_prompt is a pure text check with no backend.
 
 
 class DummyClient:
@@ -48,40 +47,12 @@ class DummyTransport:
         return self.channel
 
 
-class DummyBuffer:
-    def __init__(self):
-        self.calls = 0
-
-    def read(self, _size, _timeout):
-        self.calls += 1
-        raise paramikobackend.paramiko.buffered_pipe.PipeTimeout()
-
-
-class DummyChannel:
-    def __init__(self):
-        self.in_buffer = DummyBuffer()
-        self.in_stderr_buffer = DummyBuffer()
-        self.calls = []
-
-    def get_pty(self, **kwargs):
-        self.calls.append(("get_pty", kwargs))
-
-    def invoke_shell(self):
-        self.calls.append(("invoke_shell",))
-
-    def sendall(self, data):
-        self.calls.append(("sendall", data))
-
-
 def make_dummy_channel(ssh_backend):
     """
-        The interactive channel of the dummy transport: DummyChannel (paramiko-shaped, every read times out at
-        once), or a non-blocking FakeNativeChannel in the native backend's NativeSshChannel.
+        The interactive channel of the dummy transport: a non-blocking FakeNativeChannel in the native backend's
+        NativeSshChannel (every read times out at once).
     """
-    if ssh_backend == "paramiko":
-        rtnval = DummyChannel()
-    else:
-        rtnval = NativeSshChannel(FakeNativeChannel(blocking=False))
+    rtnval = NativeSshChannel(FakeNativeChannel(blocking=False))
     return rtnval
 
 
@@ -135,7 +106,7 @@ def test_enter_interactive_uses_channel(ssh_backend) -> None:
     testbase.assert_equal(session._ssh_runner, chan)
     testbase.assert_equal(trans.open_calls, [session._aspects.inactivity_timeout])
     expected = [
-        ("get_pty", {} if ssh_backend == "paramiko" else NATIVE_DEFAULT_PTY),
+        ("get_pty", NATIVE_DEFAULT_PTY),
         ("invoke_shell",),
         ("sendall", f"export PS1={INTERACTIVE_PROMPT}\n"),
     ]
@@ -322,7 +293,7 @@ def test_ssh_execute_command_non_interactive(ssh_backend) -> None:
 
 
 # ----------------------------------------------------------------------------------------------
-# Loopback tests: an in-process paramiko server on 127.0.0.1 (see ccai.testshared.fakes.loopback_sshd).
+# Loopback tests: protocol-ssh's embedded server on 127.0.0.1 (see ccai.testshared.fakes.embedded_sshd).
 # ----------------------------------------------------------------------------------------------
 LOOPBACK_ASPECTS = AspectsCmd(inactivity_timeout=30, completion_timeout=60)
 
@@ -333,8 +304,8 @@ def _loopback_cred(username="tester", password="pw"):
 
 
 def _require_loopback_sshd():
-    if not LOOPBACK_SSHD_SUPPORTED:
-        raise SkipError("The loopback SSH server needs a POSIX host (pty).")
+    if not PROCESS_HANDLER_SUPPORTED:
+        raise SkipError("The loopback SSH server needs a POSIX host (pty, bash).")
     return
 
 
@@ -346,7 +317,7 @@ def test_session_user_credential_is_used_to_authenticate() -> None:
 
     def case(ssh_backend):
         users = {"tester": "pw", "admin": "apw"}
-        with LoopbackSshServer(users=users) as srv:
+        with EmbeddedSshServer(users=users) as srv:
             session = SshSession("127.0.0.1", _loopback_cred(), users={"admin": _loopback_cred("admin", "apw")}, port=srv.port,
                                  session_user="admin", verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             with session:
@@ -367,7 +338,7 @@ def test_first_interactive_command_returns_its_own_output() -> None:
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
                                  verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             with session:
@@ -385,13 +356,13 @@ def test_first_interactive_command_returns_its_own_output() -> None:
 
 def test_interactive_session_on_default_vt100_pty() -> None:
     """
-        MYT-040: on paramiko's default vt100 pty (bracketed paste mode in bash >= 5.1) status and output
+        MYT-040: on the default vt100 pty (bracketed paste mode in bash >= 5.1) status and output
         are read correctly.
     """
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True,
                                  verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             with session:
@@ -496,7 +467,7 @@ def test_loopback_session_and_basis_session_run_cmd_with_stdin() -> None:
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             agent = SshAgent("127.0.0.1", _loopback_cred(), port=srv.port, verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             with agent.open_session() as session:
                 first = session.run_cmd("cat", stdin=STDIN_SECRET + "\n", aspects=LOOPBACK_ASPECTS)
@@ -516,7 +487,7 @@ def test_loopback_interactive_session_refuses_stdin_and_stays_usable() -> None:
     _require_loopback_sshd()
 
     def case(ssh_backend):
-        with LoopbackSshServer() as srv:
+        with EmbeddedSshServer() as srv:
             session = SshSession("127.0.0.1", _loopback_cred(), port=srv.port, interactive=True, pty_params={"term": "dumb"},
                                  verify_host_keys=False, aspects=LOOPBACK_ASPECTS, backend=ssh_backend)
             with session:
