@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Dict, Optional, Sequence, Union, Tuple
+from typing import Callable, Dict, Optional, Sequence, Union, Tuple
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
@@ -24,7 +24,7 @@ from ccai.credentials.sshcredential import SshCredential
 
 from ccai.interop.protocols.ssh.exceptions import SshError
 from ccai.interop.protocols.ssh.interfaces.isshclient import ISshClient
-from ccai.interop.protocols.ssh.sshbase import SshBase
+from ccai.interop.protocols.ssh.sshbase import SshBase, output_callback_kwargs
 from ccai.interop.protocols.ssh.sshconst import (
     SshJumpParams
 )
@@ -203,7 +203,8 @@ class SshAgent(SshBase):
         raise TimeoutError(f"Host {self._host} did not come back online within {reboot_timeout} seconds after reboot")
 
     def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None, ssh_client: Optional[ISshClient]=None,
-                *, stdin: Optional[str] = None) -> Tuple[int, str, str]: # pylint: disable=arguments-differ
+                *, stdin: Optional[str] = None, on_output: Optional[Callable[[str], None]] = None,
+                on_error: Optional[Callable[[str], None]] = None) -> Tuple[int, str, str]: # pylint: disable=arguments-differ
         """
             Runs a command on the designated host using the specified parameters.
 
@@ -218,11 +219,18 @@ class SshAgent(SshBase):
                           channel is then shut down so the command sees end-of-file.  Use it to pass a secret off
                           the command line, for example ``run_cmd("sudo -S -p '' -v", stdin=password + "\\n")``.
                           It is never logged or shown in an error.  It needs a command without a PTY.
+            :param on_output: Optional callable that receives the standard output as text while the command runs, chunk
+                              by chunk (decoded with ``aspects.decode_errors``; a character split between two reads is
+                              delivered whole).  It is called on the calling thread; an exception it raises stops the
+                              command and propagates.  The returned output is complete either way.  With a repeating
+                              action pattern it receives the output of every attempt.
+            :param on_error: The same for the standard error output.
 
             :returns: The status, stderr and stdout from the command that was run.
 
             :raises SemanticError: When ``stdin`` is not a ``str`` or is given for a command that runs with a PTY
-                                   (``pty_params`` passed to the call or to the agent).
+                                   (``pty_params`` passed to the call or to the agent), or when ``on_output`` /
+                                   ``on_error`` is not callable.
         """
         cleanup_client = False
 
@@ -238,6 +246,7 @@ class SshAgent(SshBase):
         run_kwargs = {}
         if stdin is not None:
             run_kwargs["stdin"] = stdin
+        run_kwargs.update(output_callback_kwargs(on_output, on_error))
 
         try:
             if ssh_client is None:
