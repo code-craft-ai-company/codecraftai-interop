@@ -124,7 +124,7 @@ class SshBase(ISystemContext):
             :param backend: The SSH library to use: ``"paramiko"`` or ``"native"`` (codecraftai-protocol-ssh).
                             When ``None`` the primary credential's ``ssh_backend`` attribute (if it has one and it
                             is not ``None``) decides, else the environment variable ``CCAI_SSH_BACKEND``, else
-                            ``"paramiko"``.  The jump host and the ``users`` credentials use the same backend.
+                            ``"native"`` (``"paramiko"`` up to 1.9.0).  The jump host and the ``users`` credentials use the same backend.
                             See :mod:`ccai.interop.protocols.ssh.sshbackend`.
 
             :raises ConfigurationError: When the backend is not one of the allowed names or its package is missing.

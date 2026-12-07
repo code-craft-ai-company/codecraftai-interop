@@ -165,14 +165,15 @@ class SshAgent(SshBase):
   never logged or shown in errors, reprs or failure reports.  It is refused with `SemanticError` on an interactive
   session or with a PTY (the terminal would echo it and the command would never see end-of-file).
 
-**SSH backends (W12 P2):** the SSH library is chosen per agent or session from two backends: `"paramiko"`, the
-default, and `"native"`, which is codecraftai-protocol-ssh. The order of precedence is:
+**SSH backends (W12 P2):** the SSH library is chosen per agent or session from two backends: `"native"`, which is
+codecraftai-protocol-ssh and the default since interop 1.10.0 (W12 P4), and `"paramiko"`, the default up to 1.9.0
+and an opt-in until interop 2.0 removes it. The order of precedence is:
 
 1. The keyword `backend=` of `SshAgent`, `SshSession` and `SshBase.connect`.
 2. The attribute `ssh_backend` of the primary credential. It is read with `getattr`, so any credential object can
    carry it, and the codecraftai-credentials classes stay unchanged.
 3. The environment variable `CCAI_SSH_BACKEND`.
-4. Otherwise `"paramiko"`.
+4. Otherwise `"native"` (`"paramiko"` up to 1.9.0).
 
 Case and surrounding spaces do not matter. Any other value raises `ConfigurationError`, and the error names the
 allowed values. The chosen backend and its source are logged at debug level.

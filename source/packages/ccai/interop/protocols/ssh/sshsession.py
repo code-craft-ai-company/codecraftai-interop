@@ -78,7 +78,7 @@ class SshSession(SshBase):
             :param aspects: Default command aspects for operations.
             :param backend: The SSH backend, ``"paramiko"`` or ``"native"``; ``None`` resolves it from the
                             credential's ``ssh_backend`` attribute, ``CCAI_SSH_BACKEND`` or the default
-                            ``"paramiko"`` (see :class:`SshBase`).
+                            ``"native"`` (see :class:`SshBase`).
         """
         SshBase.__init__(self, host, primary_credential, users=users, port=port, jump=jump,
                          pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,

@@ -44,7 +44,7 @@ def create_ssh(backend=None):
 
 
 def test_load_key_file_prefers_rsa():
-    ssh = create_ssh()
+    ssh = create_ssh("paramiko")  # the paramiko loader (native is the default since 1.10.0)
     with create_class_patch(paramikobackend.paramiko.RSAKey, "from_private_key_file") as rsa_patch, \
          create_class_patch(paramikobackend.paramiko.ECDSAKey, "from_private_key_file") as ecdsa_patch, \
          create_class_patch(paramikobackend.paramiko.Ed25519Key, "from_private_key_file") as ed_patch:
@@ -60,7 +60,7 @@ def test_load_key_file_prefers_rsa():
 
 
 def test_load_key_file_raises_when_all_fail():
-    ssh = create_ssh()
+    ssh = create_ssh("paramiko")  # the paramiko loader (native is the default since 1.10.0)
     with create_class_patch(paramikobackend.paramiko.RSAKey, "from_private_key_file") as rsa_patch, \
          create_class_patch(paramikobackend.paramiko.ECDSAKey, "from_private_key_file") as ecdsa_patch, \
          create_class_patch(paramikobackend.paramiko.Ed25519Key, "from_private_key_file") as ed_patch:

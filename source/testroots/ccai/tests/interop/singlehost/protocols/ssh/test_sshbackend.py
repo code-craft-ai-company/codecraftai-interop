@@ -18,6 +18,7 @@ from ccai.interop.protocols.ssh.backends.nativesshclient import NativeSshClient
 from ccai.interop.protocols.ssh.exceptions import SshAuthenticationError
 from ccai.interop.protocols.ssh.sshagent import SshAgent
 from ccai.interop.protocols.ssh.sshbackend import (
+    DEFAULT_SSH_BACKEND,
     SSH_BACKEND_ENVIRONMENT_VARIABLE,
     SSH_BACKEND_NATIVE,
     SSH_BACKEND_PARAMIKO,
@@ -76,11 +77,12 @@ def test_resolution_order_is_argument_then_credential_then_environment_then_defa
     testbase.assert_equal(resolve_ssh_backend_name("paramiko", make_credential("native"), env_native)[0], "paramiko")
     testbase.assert_equal(resolve_ssh_backend_name(None, make_credential("native"), env_paramiko)[0], "native")
     testbase.assert_equal(resolve_ssh_backend_name(None, make_credential(), env_native)[0], "native")
-    testbase.assert_equal(resolve_ssh_backend_name(None, make_credential(), {})[0], "paramiko")
-    testbase.assert_equal(resolve_ssh_backend_name(None, None, {})[0], "paramiko")
+    # The default is native since interop 1.10.0 (W12 P4; paramiko up to 1.9.0).
+    testbase.assert_equal(resolve_ssh_backend_name(None, make_credential(), {})[0], "native")
+    testbase.assert_equal(resolve_ssh_backend_name(None, None, {})[0], "native")
     # 'None' on the credential and an empty variable count as not set.
     testbase.assert_equal(resolve_ssh_backend_name(None, make_credential(None), {SSH_BACKEND_ENVIRONMENT_VARIABLE: " "})[0],
-                          "paramiko")
+                          "native")
     # Case and surrounding spaces do not matter.
     testbase.assert_equal(resolve_ssh_backend_name(" Native ", None, {})[0], "native")
     testbase.assert_equal(resolve_ssh_backend_name(None, None, {SSH_BACKEND_ENVIRONMENT_VARIABLE: "PARAMIKO"})[0], "paramiko")
@@ -123,7 +125,7 @@ def test_agent_uses_the_backend_from_each_source(ssh_backend):
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential(), backend=ssh_backend).backend, ssh_backend)
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential(ssh_backend)).backend, ssh_backend)
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential(other), backend=ssh_backend).backend, ssh_backend)
-        testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, SSH_BACKEND_PARAMIKO)
+        testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, DEFAULT_SSH_BACKEND)
     with EnvironmentPatch(ssh_backend):
         testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, ssh_backend)
         testbase.assert_equal(SshSession("127.0.0.1", make_credential()).backend, ssh_backend)
@@ -293,4 +295,18 @@ def test_the_native_backend_works_without_paramiko_installed():
     testbase.assert_true("run_cmd: (0, 'no-paramiko\\n', '')" in output, output)
     testbase.assert_true("paramiko-agent: ConfigurationError" in output, output)
     testbase.assert_true("paramiko-imported: False" in output, output)
+    return
+
+
+def test_default_backend_is_native():
+    """
+        W12 P4: interop 1.10.0 makes the native backend (codecraftai-protocol-ssh) the default; paramiko is an
+        opt-in (``backend="paramiko"``, the credential's ``ssh_backend`` or ``CCAI_SSH_BACKEND=paramiko``).
+    """
+    testbase.assert_equal(DEFAULT_SSH_BACKEND, SSH_BACKEND_NATIVE)
+    with EnvironmentPatch(None):
+        testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, SSH_BACKEND_NATIVE)
+        testbase.assert_equal(SshSession("127.0.0.1", make_credential()).backend, SSH_BACKEND_NATIVE)
+    with EnvironmentPatch(SSH_BACKEND_PARAMIKO):
+        testbase.assert_equal(SshAgent("127.0.0.1", make_credential()).backend, SSH_BACKEND_PARAMIKO)
     return
